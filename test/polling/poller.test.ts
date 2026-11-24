@@ -1,0 +1,279 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { ChargerPoller, MAX_BACKOFF_MS, backoffDelay, realScheduler } from '../../src/polling/poller.js';
+import type { PollerLogger } from '../../src/polling/poller.js';
+import { NetworkError, TimeoutError } from '../../src/v2c/errors.js';
+import { parseRealTimeData } from '../../src/v2c/parseRealTimeData.js';
+import type { RealTimeReading } from '../../src/v2c/types.js';
+import { LOCAL_RESPONSES, fixtureBody } from '../fixtures/v2c/responses.js';
+import type { LocalResponseFixture } from '../fixtures/v2c/responses.js';
+import { FakeClock, ScriptedClient, flush } from '../helpers/scheduler.js';
+import type { Step } from '../helpers/scheduler.js';
+
+const INTERVAL = 10_000;
+
+function reading(fixture: LocalResponseFixture, patch: Record<string, unknown> = {}): RealTimeReading {
+  return parseRealTimeData({ ...(JSON.parse(fixtureBody(fixture)) as Record<string, unknown>), ...patch });
+}
+
+const WAITING = reading(LOCAL_RESPONSES.realtimeDisconnected);
+const CONNECTED = reading(LOCAL_RESPONSES.realtimeConnected);
+const CHARGING = reading(LOCAL_RESPONSES.realtimeCharging);
+const OFFLINE = new NetworkError('ECONNREFUSED');
+
+function setup(steps: Step[], onReading?: (reading: RealTimeReading) => void) {
+  const clock = new FakeClock();
+  const client = new ScriptedClient(steps);
+  const lines: { level: keyof PollerLogger; message: string }[] = [];
+  const log: PollerLogger = {
+    info: (message) => lines.push({ level: 'info', message }),
+    warn: (message) => lines.push({ level: 'warn', message }),
+    debug: (message) => lines.push({ level: 'debug', message }),
+  };
+  const readings: RealTimeReading[] = [];
+  const poller = new ChargerPoller({
+    name: 'Garage', host: '192.0.2.10', client, intervalMs: INTERVAL, log, scheduler: clock, now: () => clock.now,
+    onReading: onReading ?? ((r) => readings.push(r)),
+  });
+  const at = (level: keyof PollerLogger) => lines.filter((line) => line.level === level).map((line) => line.message);
+  return { clock, client, poller, lines, at, readings };
+}
+
+describe('ChargerPoller', () => {
+  it('reads immediately, then at the configured interval', async () => {
+    const { clock, client, poller, readings } = setup([WAITING]);
+    poller.start();
+    await clock.advance(0);
+    assert.equal(client.calls, 1);
+    await clock.advance(30_000);
+    assert.equal(client.calls, 4);
+    assert.equal(readings.length, 4);
+    assert.deepEqual(clock.delays, [0, INTERVAL, INTERVAL, INTERVAL, INTERVAL]);
+    poller.stop();
+  });
+
+  it('caches the last successful reading, stale after 3 intervals', async () => {
+    const { clock, poller } = setup([CHARGING, OFFLINE]);
+    assert.equal(poller.isFresh(), false, 'nothing read yet');
+    poller.start();
+    await clock.advance(0);
+    assert.equal(poller.isFresh(), true);
+    assert.equal(poller.lastReading, CHARGING);
+    await clock.advance(30_000);
+    assert.equal(poller.isFresh(), true, 'exactly 3 intervals: still fresh');
+    await clock.advance(1);
+    assert.equal(poller.isFresh(), false, 'more than 3 intervals: stale');
+    assert.equal(poller.lastReading, CHARGING, 'the last reading is kept');
+    poller.stop();
+  });
+
+  it('backs off 2x the interval, doubling up to 5 minutes, then returns to normal', async () => {
+    const steps: Step[] = [WAITING, OFFLINE, OFFLINE, OFFLINE, OFFLINE, OFFLINE, OFFLINE, WAITING];
+    const { clock, poller } = setup(steps);
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(10_000 + 20_000 + 40_000 + 80_000 + 160_000 + 300_000 + 300_000);
+    assert.deepEqual(clock.delays, [0, 10_000, 20_000, 40_000, 80_000, 160_000, 300_000, 300_000, 10_000]);
+    assert.equal(MAX_BACKOFF_MS, 300_000);
+    assert.equal(backoffDelay(300_000, 1), 300_000);
+    poller.stop();
+  });
+
+  it('logs online/offline transitions only, not every failure', async () => {
+    const { clock, poller, at } = setup([WAITING, OFFLINE, OFFLINE, OFFLINE, WAITING, WAITING]);
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(10_000 + 20_000 + 40_000 + 80_000 + 10_000);
+    assert.deepEqual(at('info'), ['Garage: charger online', 'Garage: charge state Waiting', 'Garage: charger back online']);
+    assert.deepEqual(at('warn'), ['Garage: charger unreachable, now offline (V2C_NETWORK ECONNREFUSED)']);
+    assert.equal(at('debug').filter((line) => line.includes('read failed')).length, 3);
+    assert.equal(at('debug').filter((line) => line.includes('read in')).length, 3);
+    poller.stop();
+  });
+
+  it('unreachable at startup: one info line, then silence until it comes back', async () => {
+    const { clock, poller, at } = setup([new TimeoutError(5000), new TimeoutError(5000), CONNECTED]);
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(20_000 + 40_000);
+    assert.deepEqual(at('info'), [
+      'Garage: charger not reachable yet (V2C_TIMEOUT after 5000 ms), retrying',
+      'Garage: charger back online',
+      'Garage: charge state Connected',
+    ]);
+    assert.deepEqual(at('warn'), []);
+    poller.stop();
+  });
+
+  it('logs charge state changes only', async () => {
+    const { clock, poller, at } = setup([WAITING, WAITING, CONNECTED, CONNECTED, CHARGING]);
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(40_000);
+    assert.deepEqual(at('info').filter((line) => line.includes('charge state')), [
+      'Garage: charge state Waiting', 'Garage: charge state Waiting -> Connected', 'Garage: charge state Connected -> Charging',
+    ]);
+    poller.stop();
+  });
+
+  it('parse warnings are logged once per field, without the value', async () => {
+    const odd = reading(LOCAL_RESPONSES.realtimeDisconnected, { Locked: 7777777, Paused: -1 });
+    const oddAgain = reading(LOCAL_RESPONSES.realtimeDisconnected, { Locked: 8888888 });
+    const { clock, poller, at } = setup([odd, oddAgain, odd]);
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(20_000);
+    assert.deepEqual(at('warn'), [
+      'Garage: unexpected value for field Paused (UNEXPECTED_VALUE); it is ignored',
+      'Garage: unexpected value for field Locked (UNEXPECTED_VALUE); it is ignored',
+    ]);
+    assert.ok(!at('warn').join().includes('7777777'));
+    poller.stop();
+  });
+
+  it('host only at debug level, never the charger ID', async () => {
+    const { clock, poller, lines } = setup([CHARGING, OFFLINE, CHARGING]);
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(30_000);
+    for (const line of lines) {
+      if (line.level !== 'debug') {
+        assert.ok(!line.message.includes('192.0.2.10'), line.message);
+      }
+      assert.ok(!line.message.includes(String(CHARGING.deviceId)), line.message);
+    }
+    poller.stop();
+  });
+
+  it('stops cleanly: no timer left, a late response is ignored', async () => {
+    let release: (value: RealTimeReading) => void = () => undefined;
+    const { clock, client, poller, readings } = setup([() => new Promise<RealTimeReading>((resolve) => {
+      release = resolve;
+    })]);
+    poller.start();
+    await clock.advance(0);
+    assert.equal(client.calls, 1);
+    poller.stop();
+    release(WAITING);
+    await flush();
+    assert.equal(readings.length, 0);
+    assert.equal(clock.pending, 0);
+    await clock.advance(600_000);
+    assert.equal(client.calls, 1);
+    assert.equal(poller.running, false);
+  });
+
+  it('an exception in onReading is logged and polling continues', async () => {
+    const { clock, client, poller, at } = setup([WAITING], () => {
+      throw new RangeError('boom');
+    });
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(10_000);
+    assert.equal(client.calls, 2);
+    const expected = 'Garage: error while updating HomeKit (unexpected RangeError)';
+    assert.deepEqual(at('warn'), [expected, expected]);
+    poller.stop();
+  });
+
+  it('a non-Error rejection is handled (no unhandled promise)', async () => {
+    const { clock, poller, at } = setup([() => Promise.reject('weird'), WAITING]);
+    poller.start();
+    await clock.advance(0);
+    assert.deepEqual(at('info'), ['Garage: charger not reachable yet (unexpected error), retrying']);
+    poller.stop();
+  });
+
+  it('real scheduler timers are unref\'d (never keep Homebridge alive)', () => {
+    const handle = realScheduler.setTimeout(() => undefined, 60_000) as NodeJS.Timeout;
+    assert.equal(handle.hasRef(), false);
+    realScheduler.clearTimeout(handle);
+  });
+});
+
+describe('ChargerPoller and writes', () => {
+  it('a reading whose request started before a write is discarded, the next one is applied', async () => {
+    let release: (value: RealTimeReading) => void = () => undefined;
+    const paused = reading(LOCAL_RESPONSES.realtimeConnected, { Paused: 1 });
+    const { clock, poller, readings, at } = setup([
+      CONNECTED,
+      () => new Promise<RealTimeReading>((resolve) => {
+        release = resolve;
+      }),
+      paused,
+    ]);
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(10_000);
+    // The second poll is in flight: a write happens now, then the old answer arrives
+    poller.discardReadsStartedBefore(clock.now);
+    poller.accept(paused);
+    release(CONNECTED);
+    await flush();
+    assert.equal(poller.lastReading, paused, 'the confirmed state is not overwritten');
+    assert.equal(readings.at(-1), paused);
+    assert.ok(at('debug').some((line) => line.includes('reading discarded')));
+    await clock.advance(10_000);
+    assert.equal(readings.at(-1), paused, 'a poll started after the write is applied');
+    assert.equal(readings.length, 3, 'first poll, accepted confirmation, poll after the write (the discarded one is not applied)');
+    poller.stop();
+  });
+
+  it('accept() refreshes the cache and marks the charger online', async () => {
+    const { clock, poller, readings } = setup([OFFLINE]);
+    poller.start();
+    await clock.advance(0);
+    assert.equal(poller.online, false);
+    assert.equal(poller.isFresh(), false);
+    poller.accept(CHARGING);
+    assert.equal(poller.online, true);
+    assert.equal(poller.isFresh(), true);
+    assert.deepEqual(readings, [CHARGING]);
+    poller.stop();
+  });
+});
+
+describe('ChargerPoller pause/resume log', () => {
+  const charging = (paused: number) => reading(LOCAL_RESPONSES.realtimeCharging, { Paused: paused });
+
+  it('logs "charge paused" and "charge resumed" on transitions only, not at the first reading', async () => {
+    const { clock, poller, at } = setup([charging(0), charging(0), charging(1), charging(1), charging(0), charging(0)]);
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(50_000);
+    assert.deepEqual(at('info').filter((line) => line.includes('charge paused') || line.includes('charge resumed')), [
+      'Garage: charge paused (not requested by HomeKit or Matter)', 'Garage: charge resumed (not requested by HomeKit or Matter)',
+    ]);
+    poller.stop();
+  });
+
+  it('already paused at the first reading: no line', async () => {
+    const { clock, poller, at } = setup([charging(1), charging(1)]);
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(10_000);
+    assert.ok(!at('info').some((line) => line.includes('paused') || line.includes('resumed')));
+    poller.stop();
+  });
+
+  it('an unexpected Paused value neither logs nor resets the last known value', async () => {
+    const { clock, poller, at } = setup([charging(0), charging(7), charging(0), charging(1)]);
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(30_000);
+    const transitions = at('info').filter((line) => line.includes('charge paused') || line.includes('charge resumed'));
+    assert.deepEqual(transitions, ['Garage: charge paused (not requested by HomeKit or Matter)']);
+    poller.stop();
+  });
+
+  it('a write confirmation accepted into the cache logs the transition once', async () => {
+    const { clock, poller, at } = setup([charging(0), charging(1)]);
+    poller.start();
+    await clock.advance(0);
+    poller.accept(charging(1));
+    await clock.advance(10_000);
+    assert.deepEqual(at('info').filter((line) => line.includes('charge paused')), ['Garage: charge paused (confirmed HomeKit command)']);
+    poller.stop();
+  });
+});

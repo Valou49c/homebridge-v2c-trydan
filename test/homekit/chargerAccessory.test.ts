@@ -1,0 +1,293 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import { CHARGING_SUBTYPE, CONTROL_SUBTYPE, ChargerAccessory, PLUGGED_SUBTYPE } from '../../src/homekit/chargerAccessory.js';
+import { parseRealTimeData } from '../../src/v2c/parseRealTimeData.js';
+import type { RealTimeReading } from '../../src/v2c/types.js';
+import { LOCAL_RESPONSES, fixtureBody } from '../fixtures/v2c/responses.js';
+import type { LocalResponseFixture } from '../fixtures/v2c/responses.js';
+import { FakePlatformAccessory, asPlatformAccessory, hap, readCharacteristic, writeCharacteristic } from '../helpers/homebridge.js';
+
+const C = hap.Characteristic;
+const S = hap.Service;
+
+function reading(fixture: LocalResponseFixture): RealTimeReading {
+  return parseRealTimeData(JSON.parse(fixtureBody(fixture)));
+}
+
+function setup(fresh = true) {
+  const platformAccessory = new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
+  let isFresh = fresh;
+  const handler = new ChargerAccessory({
+    hap: hap as never,
+    accessory: asPlatformAccessory(platformAccessory),
+    serial: 'SERIAL_1',
+    isFresh: () => isFresh,
+  });
+  const plugged = platformAccessory.getServiceById(S.OccupancySensor, PLUGGED_SUBTYPE);
+  const charging = platformAccessory.getServiceById(S.OccupancySensor, CHARGING_SUBTYPE);
+  assert.ok(plugged && charging);
+  return { platformAccessory, handler, plugged, charging, setFresh: (value: boolean) => (isFresh = value) };
+}
+
+async function assertNoResponse(promise: Promise<unknown>): Promise<void> {
+  // HAP turns the HapStatusError thrown by onGet into its numeric status, sent to HomeKit ("No Response")
+  await assert.rejects(promise, (error: unknown) => {
+    assert.equal(error, hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    return true;
+  });
+}
+
+describe('ChargerAccessory (real HAP services)', () => {
+  it('sets AccessoryInformation and two named read-only occupancy sensors', () => {
+    const { platformAccessory, plugged, charging } = setup();
+    const info = platformAccessory.getService(S.AccessoryInformation);
+    assert.ok(info);
+    assert.equal(info.getCharacteristic(C.Manufacturer).value, 'V2C');
+    assert.equal(info.getCharacteristic(C.Model).value, 'Trydan');
+    assert.equal(info.getCharacteristic(C.SerialNumber).value, 'SERIAL_1');
+    assert.equal(plugged.displayName, 'Véhicule branché');
+    assert.equal(charging.displayName, 'Recharge en cours');
+    const occupancySensors = platformAccessory.services.filter((service) => service.UUID === S.OccupancySensor.UUID);
+    assert.equal(occupancySensors.length, 2);
+    for (const service of occupancySensors) {
+      for (const characteristic of service.characteristics) {
+        assert.ok(!characteristic.props.perms.includes(hap.Perms.PAIRED_WRITE) || characteristic.UUID === C.Name.UUID
+          || characteristic.UUID === C.ConfiguredName.UUID, `${characteristic.displayName} is writable`);
+      }
+    }
+  });
+
+  it('reuses existing services when restored from cache (no duplicates)', () => {
+    const { platformAccessory } = setup();
+    new ChargerAccessory({ hap: hap as never, accessory: asPlatformAccessory(platformAccessory), serial: 'SERIAL_1', isFresh: () => true });
+    assert.equal(platformAccessory.services.filter((service) => service.UUID === S.OccupancySensor.UUID).length, 2);
+  });
+
+  it('onGet returns the cached values for the three real situations', async () => {
+    const { handler, plugged, charging } = setup();
+    const cases: [LocalResponseFixture, number, number][] = [
+      [LOCAL_RESPONSES.realtimeDisconnected, 0, 0],
+      [LOCAL_RESPONSES.realtimeConnected, 1, 0],
+      [LOCAL_RESPONSES.realtimeCharging, 1, 1],
+    ];
+    for (const [fixture, pluggedValue, chargingValue] of cases) {
+      handler.update(reading(fixture));
+      assert.equal(await readCharacteristic(plugged, C.OccupancyDetected), pluggedValue);
+      assert.equal(await readCharacteristic(charging, C.OccupancyDetected), chargingValue);
+      assert.equal(await readCharacteristic(plugged, C.StatusFault), 0);
+      assert.equal(await readCharacteristic(charging, C.StatusFault), 0);
+    }
+  });
+
+  it('onGet raises SERVICE_COMMUNICATION_FAILURE before the first reading and when stale', async () => {
+    const { handler, plugged, charging, setFresh } = setup();
+    await assertNoResponse(readCharacteristic(plugged, C.OccupancyDetected));
+    handler.update(reading(LOCAL_RESPONSES.realtimeCharging));
+    assert.equal(await readCharacteristic(charging, C.OccupancyDetected), 1);
+    setFresh(false);
+    await assertNoResponse(readCharacteristic(charging, C.OccupancyDetected));
+    await assertNoResponse(readCharacteristic(plugged, C.StatusFault));
+  });
+
+  it('pushes characteristics only when a value changes, and the firmware revision', () => {
+    const { platformAccessory, handler, plugged, charging } = setup();
+    const changes: string[] = [];
+    for (const [label, service] of [['plugged', plugged], ['charging', charging]] as const) {
+      for (const characteristic of [C.OccupancyDetected, C.StatusFault]) {
+        service.getCharacteristic(characteristic).on('change', () => changes.push(`${label}.${characteristic === C.StatusFault ? 'fault' : 'occupancy'}`));
+      }
+    }
+    handler.update(reading(LOCAL_RESPONSES.realtimeConnected));
+    // First reading: initial sync of the four values
+    assert.deepEqual(changes.sort(), ['charging.fault', 'charging.occupancy', 'plugged.fault', 'plugged.occupancy']);
+    changes.length = 0;
+    handler.update(reading(LOCAL_RESPONSES.realtimeConnected));
+    assert.deepEqual(changes, [], 'no update when nothing changes');
+    handler.update(reading(LOCAL_RESPONSES.realtimeCharging));
+    assert.deepEqual(changes, ['charging.occupancy']);
+    assert.equal(platformAccessory.getService(S.AccessoryInformation)?.getCharacteristic(C.FirmwareRevision).value, '2.5.1');
+  });
+
+  it('a fault sets StatusFault on both sensors and keeps "vehicle connected"', async () => {
+    const { handler, plugged, charging } = setup();
+    handler.update(reading(LOCAL_RESPONSES.realtimeCharging));
+    const fault = reading(LOCAL_RESPONSES.realtimeCharging);
+    fault.state.chargeState = 'Fault' as typeof fault.state.chargeState;
+    handler.update(fault);
+    assert.equal(await readCharacteristic(plugged, C.OccupancyDetected), 1);
+    assert.equal(await readCharacteristic(charging, C.OccupancyDetected), 0);
+    assert.equal(await readCharacteristic(plugged, C.StatusFault), 1);
+    assert.equal(await readCharacteristic(charging, C.StatusFault), 1);
+  });
+});
+
+describe('ChargerAccessory outlet "Recharge autorisée"', () => {
+  function withControl(requestOn: (on: boolean) => Promise<void>, existing?: FakePlatformAccessory) {
+    const platformAccessory = existing ?? new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
+    const requests: boolean[] = [];
+    const handler = new ChargerAccessory({
+      hap: hap as never,
+      accessory: asPlatformAccessory(platformAccessory),
+      serial: 'SERIAL_1',
+      isFresh: () => true,
+      control: { requestOn: (on) => {
+        requests.push(on);
+        return requestOn(on);
+      } },
+    });
+    const outlet = platformAccessory.getServiceById(S.Outlet, CONTROL_SUBTYPE);
+    return { platformAccessory, handler, outlet, requests };
+  }
+
+  it('absent without control; the two sensors are unchanged', () => {
+    const { platformAccessory, handler } = setup();
+    assert.equal(platformAccessory.getServiceById(S.Outlet, CONTROL_SUBTYPE), undefined);
+    assert.equal(handler.hasOutlet, false);
+    assert.equal(handler.removedOutlet, false);
+  });
+
+  it('present with control: On = not paused, OutletInUse = Charging', async () => {
+    const { handler, outlet } = withControl(async () => undefined);
+    assert.ok(outlet);
+    assert.equal(outlet.displayName, 'Recharge autorisée');
+    await assert.rejects(readCharacteristic(outlet, C.On), (error) => error === hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    handler.update(reading(LOCAL_RESPONSES.realtimeCharging));
+    assert.equal(await readCharacteristic(outlet, C.On), true);
+    assert.equal(await readCharacteristic(outlet, C.OutletInUse), true);
+    handler.update(parseRealTimeData({ ...JSON.parse(fixtureBody(LOCAL_RESPONSES.realtimeConnected)), Paused: 1 }));
+    assert.equal(await readCharacteristic(outlet, C.On), false);
+    assert.equal(await readCharacteristic(outlet, C.OutletInUse), false);
+    handler.update(parseRealTimeData({ ...JSON.parse(fixtureBody(LOCAL_RESPONSES.realtimeConnected)), Paused: 9 }));
+    await assert.rejects(readCharacteristic(outlet, C.On), (error) => error === hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  });
+
+  it('onSet forwards a boolean to the controller; a refusal becomes "No Response"', async () => {
+    const ok = withControl(async () => undefined);
+    ok.handler.update(reading(LOCAL_RESPONSES.realtimeConnected));
+    assert.ok(ok.outlet);
+    await writeCharacteristic(ok.outlet, C.On, false);
+    assert.deepEqual(ok.requests, [false]);
+    const ko = withControl(async () => {
+      throw new Error('refused');
+    });
+    ko.handler.update(reading(LOCAL_RESPONSES.realtimeConnected));
+    assert.ok(ko.outlet);
+    await assert.rejects(writeCharacteristic(ko.outlet, C.On, true), (error) => error === hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  });
+
+  it('while held, readings do not change On; on release the real value is shown', async () => {
+    const { handler, outlet } = withControl(async () => undefined);
+    assert.ok(outlet);
+    const pushes: unknown[] = [];
+    handler.update(reading(LOCAL_RESPONSES.realtimeConnected)); // Paused 0 -> On true
+    // Spy on the plugin's own pushes (a HAP get also changes the value: not what is tested here)
+    const original = outlet.updateCharacteristic.bind(outlet);
+    outlet.updateCharacteristic = ((characteristic: Parameters<typeof original>[0], value: Parameters<typeof original>[1]) => {
+      if (characteristic === C.On) {
+        pushes.push(value);
+      }
+      return original(characteristic, value);
+    }) as typeof outlet.updateCharacteristic;
+    handler.holdOutletOn(false);
+    handler.update(reading(LOCAL_RESPONSES.realtimeConnected)); // stale: still not paused
+    assert.equal(await readCharacteristic(outlet, C.On), false, 'the requested value is shown');
+    assert.deepEqual(pushes, []);
+    handler.releaseOutletOn(true);
+    assert.deepEqual(pushes, [true], 'not applied: back to the value really read');
+  });
+
+  it('removed from a cached accessory when control is off, sensors kept', () => {
+    const cached = withControl(async () => undefined).platformAccessory;
+    assert.ok(cached.getServiceById(S.Outlet, CONTROL_SUBTYPE));
+    const handler = new ChargerAccessory({ hap: hap as never, accessory: asPlatformAccessory(cached), serial: 'SERIAL_1', isFresh: () => true });
+    assert.equal(handler.removedOutlet, true);
+    assert.equal(cached.getServiceById(S.Outlet, CONTROL_SUBTYPE), undefined);
+    assert.ok(cached.getServiceById(S.OccupancySensor, PLUGGED_SUBTYPE));
+    assert.ok(cached.getServiceById(S.OccupancySensor, CHARGING_SUBTYPE));
+  });
+});
+
+describe('ChargerAccessory "Recharge en cours" and OutletInUse after a pause (real test)', () => {
+  const base = JSON.parse(fixtureBody(LOCAL_RESPONSES.realtimeCharging)) as Record<string, unknown>;
+  const at = (patch: Record<string, unknown>) => parseRealTimeData({ ...base, ...patch });
+
+  it('state C paused at 0 W is not charging; resumed at 0 W neither; power back -> charging', async () => {
+    const platformAccessory = new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
+    const handler = new ChargerAccessory({
+      hap: hap as never, accessory: asPlatformAccessory(platformAccessory), serial: 'SERIAL_1', isFresh: () => true,
+      control: { requestOn: async () => undefined },
+    });
+    const charging = platformAccessory.getServiceById(S.OccupancySensor, CHARGING_SUBTYPE);
+    const plugged = platformAccessory.getServiceById(S.OccupancySensor, PLUGGED_SUBTYPE);
+    const outlet = platformAccessory.getServiceById(S.Outlet, CONTROL_SUBTYPE);
+    assert.ok(charging && plugged && outlet);
+    const check = async (label: string, chargingValue: number, inUse: boolean, on: boolean) => {
+      assert.equal(await readCharacteristic(charging, C.OccupancyDetected), chargingValue, label);
+      assert.equal(await readCharacteristic(outlet, C.OutletInUse), inUse, label);
+      assert.equal(await readCharacteristic(outlet, C.On), on, label);
+      assert.equal(await readCharacteristic(plugged, C.OccupancyDetected), 1, label);
+    };
+
+    handler.update(at({ ChargeState: 2, Paused: 0, ChargePower: 6945.3, Intensity: 32 }));
+    await check('charging before the pause', 1, true, true);
+    handler.update(at({ ChargeState: 2, Paused: 1, ChargePower: 6945.3, Intensity: 0 }));
+    await check('immediately after the pause (power not refreshed)', 0, false, false);
+    handler.update(at({ ChargeState: 2, Paused: 1, ChargePower: 0, Intensity: 0 }));
+    await check('15 s after the pause', 0, false, false);
+    handler.update(at({ ChargeState: 2, Paused: 0, ChargePower: 0, Intensity: 32 }));
+    await check('immediately after the resume (0 W)', 0, false, true);
+    handler.update(at({ ChargeState: 2, Paused: 0, ChargePower: 6958.43, Intensity: 32 }));
+    await check('20 s after the resume', 1, true, true);
+  });
+});
+
+describe('ChargerAccessory ConfiguredName', () => {
+  const NAMES: [string, string][] = [[PLUGGED_SUBTYPE, 'Véhicule branché'], [CHARGING_SUBTYPE, 'Recharge en cours']];
+
+  function build(accessory: FakePlatformAccessory) {
+    return new ChargerAccessory({
+      hap: hap as never, accessory: asPlatformAccessory(accessory), serial: 'SERIAL_1', isFresh: () => true,
+      control: { requestOn: async () => undefined },
+    });
+  }
+
+  it('new accessory: ConfiguredName set to the French names on the three services, once', () => {
+    const accessory = new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
+    build(accessory);
+    build(accessory);
+    const services: [hap.Service | undefined, string][] = [
+      ...NAMES.map(([subtype, name]) => [accessory.getServiceById(S.OccupancySensor, subtype), name] as [hap.Service | undefined, string]),
+      [accessory.getServiceById(S.Outlet, CONTROL_SUBTYPE), 'Recharge autorisée'],
+    ];
+    for (const [service, name] of services) {
+      assert.ok(service);
+      assert.equal(service.getCharacteristic(C.ConfiguredName).value, name);
+      assert.equal(service.getCharacteristic(C.Name).value, name);
+      assert.equal(service.characteristics.filter((characteristic) => characteristic.UUID === C.ConfiguredName.UUID).length, 1);
+    }
+  });
+
+  it('a name chosen in the Home app survives the accessory cache and a restart', async () => {
+    const accessory = new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
+    build(accessory);
+    const outlet = accessory.getServiceById(S.Outlet, CONTROL_SUBTYPE);
+    assert.ok(outlet);
+    // The Home app renames the service: a write of ConfiguredName by the controller
+    await writeCharacteristic(outlet, C.ConfiguredName, 'Charge voiture');
+    const restored = accessory.restoredFromCache();
+    build(restored);
+    assert.equal(restored.getServiceById(S.Outlet, CONTROL_SUBTYPE)?.getCharacteristic(C.ConfiguredName).value, 'Charge voiture');
+    assert.equal(restored.getServiceById(S.OccupancySensor, PLUGGED_SUBTYPE)?.getCharacteristic(C.ConfiguredName).value, 'Véhicule branché');
+  });
+
+  it('an accessory cached by 0.0.1 (no ConfiguredName) gets it on restore', () => {
+    const old = new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
+    old.addService(S.Outlet, 'Recharge autorisée', CONTROL_SUBTYPE);
+    const outlet = old.getServiceById(S.Outlet, CONTROL_SUBTYPE);
+    assert.ok(outlet);
+    assert.equal(outlet.testCharacteristic(C.ConfiguredName), false);
+    build(old);
+    assert.equal(outlet.getCharacteristic(C.ConfiguredName).value, 'Recharge autorisée');
+  });
+});

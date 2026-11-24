@@ -1,0 +1,245 @@
+// One poller per charger: one request at a time, cache of the last successful reading,
+// backoff after errors, transition-only logging. Never throws and leaves no promise unhandled.
+
+import { describeError } from '../v2c/errors.js';
+import type { ChargeState, RealTimeReading } from '../v2c/types.js';
+
+export const STALE_AFTER_INTERVALS = 3;
+export const MAX_BACKOFF_MS = 5 * 60 * 1000;
+
+export interface Scheduler {
+  setTimeout(callback: () => void, delayMs: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+/** Real timers, unref'd so that they never keep Homebridge alive at shutdown. */
+export const realScheduler: Scheduler = {
+  setTimeout: (callback, delayMs) => setTimeout(callback, delayMs).unref(),
+  clearTimeout: (handle) => clearTimeout(handle as NodeJS.Timeout),
+};
+
+export interface PollerLogger {
+  info(message: string): void;
+  warn(message: string): void;
+  debug(message: string): void;
+}
+
+export interface ChargerReader {
+  getRealTimeData(): Promise<RealTimeReading>;
+}
+
+export interface PollerOptions {
+  /** Configured charger name, used in every log line (never the ID, SSID or IP at info level) */
+  name: string;
+  /** Only logged at debug level */
+  host: string;
+  client: ChargerReader;
+  intervalMs: number;
+  log: PollerLogger;
+  scheduler?: Scheduler;
+  now?: () => number;
+  /** Called after each successful reading; its exceptions are caught and logged */
+  onReading?: (reading: RealTimeReading) => void;
+  /** True while a pause/resume command is being applied (labels pause/resume transitions) */
+  commandInProgress?: () => boolean;
+  /** Origin of the command in progress or last sent: 'HomeKit' (HAP outlet) or 'Matter'; default 'HomeKit' */
+  commandOrigin?: () => string;
+  /** Called after each failed read attempt; its exceptions are caught and logged */
+  onFailure?: () => void;
+  /** True (once) when a transition to `paused` is a HomeKit command that ended unconfirmed and was applied late */
+  lateCommandApplied?: (paused: boolean) => boolean;
+}
+
+/** Where a pause/resume transition was observed. */
+type ReadingOrigin = 'poll' | 'confirmation';
+
+/** Delay after `failures` consecutive errors: 2 x interval, doubled each time, at most 5 minutes. */
+export function backoffDelay(intervalMs: number, failures: number): number {
+  return Math.min(MAX_BACKOFF_MS, intervalMs * 2 ** Math.max(1, failures));
+}
+
+export class ChargerPoller {
+  readonly #options: PollerOptions;
+  readonly #scheduler: Scheduler;
+  readonly #now: () => number;
+  #timer: unknown;
+  #running = false;
+  /** Incremented by start() and stop(): a request completing in another generation is ignored */
+  #generation = 0;
+  #reading: RealTimeReading | undefined;
+  #readingAt: number | undefined;
+  #online: boolean | undefined;
+  #failures = 0;
+  #chargeState: ChargeState | undefined;
+  /** Last known Paused value (undefined readings do not change it) */
+  #paused: boolean | undefined;
+  /** Readings whose request started before this time are discarded (a write happened since) */
+  #discardBefore = Number.NEGATIVE_INFINITY;
+  readonly #warnedFields = new Set<string>();
+
+  constructor(options: PollerOptions) {
+    this.#options = options;
+    this.#scheduler = options.scheduler ?? realScheduler;
+    this.#now = options.now ?? (() => Date.now());
+  }
+
+  /** Starts polling: first read immediately. */
+  start(): void {
+    if (this.#running) {
+      return;
+    }
+    this.#running = true;
+    this.#generation++;
+    this.#schedule(0);
+  }
+
+  /** Stops polling; a request in progress is ignored when it completes. */
+  stop(): void {
+    this.#running = false;
+    this.#generation++;
+    if (this.#timer !== undefined) {
+      this.#scheduler.clearTimeout(this.#timer);
+      this.#timer = undefined;
+    }
+  }
+
+  get running(): boolean {
+    return this.#running;
+  }
+
+  /** Last successful reading (possibly stale). */
+  get lastReading(): RealTimeReading | undefined {
+    return this.#reading;
+  }
+
+  /** undefined before the first attempt, then whether the last attempt succeeded. */
+  get online(): boolean | undefined {
+    return this.#online;
+  }
+
+  /**
+   * Readings whose request started before `time` are discarded when they complete: they may
+   * predate a write and would overwrite its confirmed state (ADR 0002).
+   */
+  discardReadsStartedBefore(time: number): void {
+    this.#discardBefore = Math.max(this.#discardBefore, time);
+  }
+
+  /** Injects a reading obtained elsewhere (write confirmation) into the cache, as a poll would. */
+  accept(reading: RealTimeReading): void {
+    this.#online = true;
+    this.#apply(reading, 'confirmation');
+  }
+
+  /** True when a successful reading exists and is at most 3 intervals old. */
+  isFresh(): boolean {
+    return this.#readingAt !== undefined && this.#now() - this.#readingAt <= STALE_AFTER_INTERVALS * this.#options.intervalMs;
+  }
+
+  #schedule(delayMs: number): void {
+    if (!this.#running) {
+      return;
+    }
+    this.#timer = this.#scheduler.setTimeout(() => {
+      this.#timer = undefined;
+      this.#poll().catch((error: unknown) => {
+        // Defensive: #poll handles its own errors
+        this.#options.log.warn(`${this.#options.name}: internal polling error (${describeError(error)})`);
+        this.#schedule(this.#options.intervalMs);
+      });
+    }, delayMs);
+  }
+
+  async #poll(): Promise<void> {
+    const { name, host, client, log, intervalMs } = this.#options;
+    const started = this.#now();
+    const generation = this.#generation;
+    let reading: RealTimeReading;
+    try {
+      reading = await client.getRealTimeData();
+    } catch (error) {
+      if (!this.#running || generation !== this.#generation) {
+        return;
+      }
+      this.#failures++;
+      const delay = backoffDelay(intervalMs, this.#failures);
+      const reason = describeError(error);
+      if (this.#online === true) {
+        log.warn(`${name}: charger unreachable, now offline (${reason})`);
+      } else if (this.#online === undefined) {
+        log.info(`${name}: charger not reachable yet (${reason}), retrying`);
+      }
+      this.#online = false;
+      log.debug(`${name} (${host}): read failed (${reason}), next attempt in ${Math.round(delay / 1000)} s`);
+      try {
+        this.#options.onFailure?.();
+      } catch (callbackError) {
+        log.warn(`${name}: error while updating HomeKit (${describeError(callbackError)})`);
+      }
+      this.#schedule(delay);
+      return;
+    }
+    if (!this.#running || generation !== this.#generation) {
+      return;
+    }
+
+    this.#failures = 0;
+    if (this.#online === false) {
+      log.info(`${name}: charger back online`);
+    } else if (this.#online === undefined) {
+      log.info(`${name}: charger online`);
+    }
+    this.#online = true;
+
+    if (started <= this.#discardBefore) {
+      log.debug(`${name} (${host}): reading discarded, its request started before the last write`);
+    } else {
+      log.debug(`${name} (${host}): read in ${Math.round(this.#now() - started)} ms, state ${reading.state.chargeState}`);
+      this.#apply(reading, 'poll');
+    }
+    this.#schedule(intervalMs);
+  }
+
+  #originLabel(origin: ReadingOrigin, paused: boolean): string {
+    const command = this.#options.commandOrigin?.() ?? 'HomeKit';
+    if (origin === 'confirmation') {
+      return `confirmed ${command} command`;
+    }
+    if (this.#options.commandInProgress?.() === true) {
+      return `during a ${command} command`;
+    }
+    return this.#options.lateCommandApplied?.(paused) === true ? `unconfirmed ${command} command, applied late` : 'not requested by HomeKit or Matter';
+  }
+
+  /** Caches a reading, logs state changes and new parse warnings, and notifies onReading. */
+  #apply(reading: RealTimeReading, origin: ReadingOrigin): void {
+    const { name, log } = this.#options;
+    this.#reading = reading;
+    this.#readingAt = this.#now();
+
+    const state = reading.state.chargeState;
+    if (state !== this.#chargeState) {
+      log.info(`${name}: charge state ${this.#chargeState === undefined ? '' : `${this.#chargeState} -> `}${state}`);
+      this.#chargeState = state;
+    }
+    // Pause/resume transitions only: no line for the first reading nor for an unexpected value
+    const paused = reading.state.paused;
+    if (paused !== undefined) {
+      if (this.#paused !== undefined && paused !== this.#paused) {
+        log.info(`${name}: charge ${paused ? 'paused' : 'resumed'} (${this.#originLabel(origin, paused)})`);
+      }
+      this.#paused = paused;
+    }
+    for (const warning of reading.warnings) {
+      if (!this.#warnedFields.has(warning.field)) {
+        this.#warnedFields.add(warning.field);
+        log.warn(`${name}: unexpected value for field ${warning.field} (${warning.reason}); it is ignored`);
+      }
+    }
+    try {
+      this.#options.onReading?.(reading);
+    } catch (error) {
+      log.warn(`${name}: error while updating HomeKit (${describeError(error)})`);
+    }
+  }
+}

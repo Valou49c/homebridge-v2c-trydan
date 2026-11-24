@@ -1,0 +1,80 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: [22.x, 24.x, 26.x]
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        run: npm test
+
+      - name: Package content (npm pack --dry-run)
+        run: npm run check:pack
+
+  # engines.homebridge accepts ^1.8.5: the tests (HAP services) run again with the HAP-NodeJS of Homebridge 1.x.
+  # Homebridge 1.x ships "hap-nodejs" (not "@homebridge/hap-nodejs"): it is installed under the name the tests
+  # import, after compiling against the locked Homebridge 2 types (Homebridge 1.x has no Matter types).
+  # Node 22: the only version common to this plugin and Homebridge 1.x (1.8.0 to 1.8.4 declare Node 18 and 20 only,
+  # hence ^1.8.5; 1.8.5 is the lowest bound tested).
+  # Limit: the Homebridge API object is the tests' fake (test/helpers/homebridge.ts), not Homebridge 1.x itself.
+  homebridge-1:
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - homebridge: 1.8.5
+            hap-nodejs: 0.12.3
+          - homebridge: 1.11.4
+            hap-nodejs: 0.14.3
+
+    name: HAP tests with Homebridge ${{ matrix.homebridge }} (hap-nodejs ${{ matrix.hap-nodejs }})
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Use Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build plugin and tests (Homebridge 2 types)
+        run: npm run build && npx tsc -p tsconfig.test.json
+
+      - name: Use hap-nodejs ${{ matrix.hap-nodejs }}
+        run: |
+          npm install --no-save --no-audit --no-fund "@homebridge/hap-nodejs@npm:hap-nodejs@${{ matrix.hap-nodejs }}"
+          test "$(node -p "require('./node_modules/@homebridge/hap-nodejs/package.json').version")" = "${{ matrix.hap-nodejs }}"
+
+      - name: Test
+        run: node --test ".test-dist/test/**/*.test.js"

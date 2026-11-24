@@ -1,0 +1,38 @@
+version: 2
+updates:
+  # Development dependencies only (the plugin has no runtime dependency), grouped in one weekly pull request.
+  # @homebridge/hap-nodejs is pinned to the exact version shipped by homebridge: updated together with it.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: build
+      include: scope
+    groups:
+      dev-dependencies:
+        dependency-type: development
+        exclude-patterns:
+          - homebridge
+          - '@homebridge/hap-nodejs'
+      homebridge:
+        patterns:
+          - homebridge
+          - '@homebridge/hap-nodejs'
+    ignore:
+      # TypeScript 7: typescript-eslint 8 requires typescript <6.1.0 and stops on TS 7.0 (npm ci fails with ERESOLVE,
+      # PR #1). Remove this rule once typescript-eslint supports TypeScript 7
+      # (https://github.com/typescript-eslint/typescript-eslint/issues/10940).
+      - dependency-name: typescript
+        update-types: ['version-update:semver-major']
+      # The types follow the lowest supported Node.js (22, engines.node): newer majors would accept APIs Node 22 lacks.
+      - dependency-name: '@types/node'
+        update-types: ['version-update:semver-major']
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: ci

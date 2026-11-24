@@ -1,0 +1,216 @@
+// Platform with enableControl: outlet exposure, write path only from HomeKit onSet.
+
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+
+import type { PlatformConfig } from 'homebridge';
+
+import { CONTROL_SUBTYPE } from '../../src/homekit/chargerAccessory.js';
+import { V2CTrydanPlatform } from '../../src/platform.js';
+import { PLATFORM_NAME } from '../../src/settings.js';
+import { uuidSeed } from '../../src/v2c/identity.js';
+import { FakePlatformAccessory, asPlatformAccessory, createApi, createLog, hap, readCharacteristic, writeCharacteristic } from '../helpers/homebridge.js';
+import { FakeCharger, FakeClock } from '../helpers/scheduler.js';
+
+const C = hap.Characteristic;
+const S = hap.Service;
+
+function setup(enableControl: boolean | undefined, cache: FakePlatformAccessory[] = []) {
+  const fake = createApi();
+  const { log, at, entries } = createLog();
+  const clock = new FakeClock();
+  const charger = new FakeCharger();
+  const created: { host: string; allowWrites: boolean }[] = [];
+  const entry: Record<string, unknown> = { name: 'Garage', host: '192.0.2.10' };
+  if (enableControl !== undefined) {
+    entry.enableControl = enableControl;
+  }
+  const config: PlatformConfig = { platform: PLATFORM_NAME, name: 'V2C Trydan', chargers: [entry], pollIntervalSeconds: 10 };
+  const platform = new V2CTrydanPlatform(log, config, fake.api, {
+    createClient: (host, options) => {
+      created.push({ host, allowWrites: options.allowWrites });
+      return charger;
+    },
+    scheduler: clock,
+    now: () => clock.now,
+  });
+  for (const accessory of cache) {
+    platform.configureAccessory(asPlatformAccessory(accessory));
+  }
+  const launch = async () => {
+    fake.emit('didFinishLaunching');
+    await clock.advance(0);
+  };
+  const outlet = () => fake.registered.concat(cache)[0]?.getServiceById(S.Outlet, CONTROL_SUBTYPE);
+  return { fake, at, entries, clock, charger, created, launch, outlet };
+}
+
+describe('V2CTrydanPlatform with enableControl off (default)', () => {
+  for (const value of [undefined, false]) {
+    it(`enableControl ${String(value)}: read-only client, no outlet, no write ever`, async () => {
+      const { charger, created, clock, launch, outlet } = setup(value);
+      await launch();
+      await clock.advance(120_000);
+      assert.deepEqual(created, [{ host: '192.0.2.10', allowWrites: false }]);
+      assert.equal(outlet(), undefined);
+      assert.deepEqual(charger.writes, []);
+    });
+  }
+
+  it('true -> false: the cached outlet is removed, not the accessory', async () => {
+    const cached = new FakePlatformAccessory('Garage', hap.uuid.generate(uuidSeed('DEVICE_1')));
+    cached.context = { host: '192.0.2.10', name: 'Garage' };
+    cached.addService(S.Outlet, 'Recharge autorisée', CONTROL_SUBTYPE);
+    const { fake, at, launch, charger } = setup(false, [cached]);
+    await launch();
+    assert.equal(cached.getServiceById(S.Outlet, CONTROL_SUBTYPE), undefined);
+    assert.ok(at('info').includes('Garage: "Recharge autorisée" removed (enableControl is off)'));
+    assert.deepEqual(fake.unregistered, []);
+    assert.ok(fake.updated.includes(cached));
+    assert.deepEqual(charger.writes, []);
+  });
+});
+
+describe('V2CTrydanPlatform with enableControl on', () => {
+  it('write-capable client, outlet exposed, but polling, startup and restore never write', async () => {
+    const cached = new FakePlatformAccessory('Garage', hap.uuid.generate(uuidSeed('DEVICE_1')));
+    cached.context = { host: '192.0.2.10', name: 'Garage' };
+    const { charger, created, clock, launch, outlet, at } = setup(true, [cached]);
+    await launch();
+    await clock.advance(600_000);
+    assert.deepEqual(created, [{ host: '192.0.2.10', allowWrites: true }]);
+    assert.ok(outlet());
+    assert.ok(at('info').includes('Garage: control enabled ("Recharge autorisée": pause and resume only)'));
+    assert.deepEqual(charger.writes, [], 'no write without a HomeKit command');
+    assert.ok(charger.reads > 50);
+  });
+
+  it('HomeKit turns the outlet off: one write, confirmed by read-back, outlet stays off', async () => {
+    const { charger, clock, launch, outlet, at } = setup(true);
+    await launch();
+    const service = outlet();
+    assert.ok(service);
+    assert.equal(await readCharacteristic(service, C.On), true);
+    charger.applyAfterReads = 1; // applied after one read
+    await writeCharacteristic(service, C.On, false);
+    assert.deepEqual(charger.writes, [true]);
+    await clock.advance(2000);
+    assert.equal(charger.paused, 1);
+    assert.equal(await readCharacteristic(service, C.On), false);
+    assert.ok(at('info').includes('Garage: pause confirmed'));
+    await clock.advance(60_000);
+    assert.deepEqual(charger.writes, [true]);
+    assert.equal(await readCharacteristic(service, C.On), false);
+  });
+
+  it('not applied by the charger: outlet back to the real value, no retry', async () => {
+    const { charger, clock, launch, outlet, at } = setup(true);
+    await launch();
+    const service = outlet();
+    assert.ok(service);
+    charger.ignoreWrites = true;
+    await writeCharacteristic(service, C.On, false);
+    await clock.advance(6000);
+    assert.equal(await readCharacteristic(service, C.On), true, 'real value: not paused');
+    assert.ok(at('warn').some((line) => line.startsWith('Garage: pause not confirmed after 4 read(s)')));
+    await clock.advance(600_000);
+    assert.deepEqual(charger.writes, [true]);
+  });
+
+  it('refused when the charger is offline: No Response, nothing sent', async () => {
+    const { charger, clock, launch, outlet } = setup(true);
+    await launch();
+    const service = outlet();
+    assert.ok(service);
+    charger.offline = true;
+    await clock.advance(10_000);
+    await assert.rejects(writeCharacteristic(service, C.On, false), (error) => error === hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+    assert.deepEqual(charger.writes, []);
+  });
+
+  it('logs never contain the charger ID; the host only at debug level', async () => {
+    const { charger, clock, launch, outlet, entries } = setup(true);
+    await launch();
+    const service = outlet();
+    assert.ok(service);
+    await writeCharacteristic(service, C.On, false);
+    await clock.advance(10_000);
+    assert.equal(charger.writes.length, 1);
+    assert.ok(entries.some((entry) => entry.message.includes('write answered HTTP 200')), 'write summary at debug');
+    for (const entry of entries) {
+      assert.ok(!entry.message.includes(charger.id), entry.message);
+      if (entry.level !== 'debug') {
+        assert.ok(!entry.message.includes('192.0.2.10'), entry.message);
+      }
+    }
+  });
+});
+
+describe('V2CTrydanPlatform: charging sensor around a pause (real test)', () => {
+  it('pause confirmed -> "Recharge en cours" and OutletInUse off; resume -> on only when power is back', async () => {
+    const { fake, charger, clock, launch, outlet } = setup(true);
+    charger.chargeState = 2;
+    charger.chargePowerW = 6945.3;
+    await launch();
+    const service = outlet();
+    const sensor = fake.registered[0]?.getServiceById(S.OccupancySensor, 'charging');
+    assert.ok(service && sensor);
+    assert.equal(await readCharacteristic(sensor, C.OccupancyDetected), 1);
+    assert.equal(await readCharacteristic(service, C.OutletInUse), true);
+
+    await writeCharacteristic(service, C.On, false);
+    await clock.advance(0);
+    assert.deepEqual(charger.writes, [true]);
+    assert.equal(await readCharacteristic(sensor, C.OccupancyDetected), 0, 'paused in state C: not charging');
+    assert.equal(await readCharacteristic(service, C.OutletInUse), false);
+
+    charger.chargePowerW = 0; // the vehicle ramps up again after the resume
+    await clock.advance(5000);
+    await writeCharacteristic(service, C.On, true);
+    await clock.advance(0);
+    assert.deepEqual(charger.writes, [true, false]);
+    assert.equal(await readCharacteristic(service, C.On), true);
+    assert.equal(await readCharacteristic(sensor, C.OccupancyDetected), 0, 'resumed but still 0 W');
+
+    charger.chargePowerW = 6958.43;
+    await clock.advance(10_000);
+    assert.equal(await readCharacteristic(sensor, C.OccupancyDetected), 1, 'power back: charging');
+    assert.equal(await readCharacteristic(service, C.OutletInUse), true);
+  });
+});
+
+describe('V2CTrydanPlatform: origin of pause/resume transitions', () => {
+  it('resumed from the V2C app (no HomeKit command) -> "charge resumed (not requested by HomeKit or Matter)", no write', async () => {
+    const { charger, clock, launch, at } = setup(true);
+    charger.chargeState = 2;
+    charger.paused = 1; // stopped with the physical button
+    await launch();
+    charger.paused = 0; // resumed from the V2C app
+    charger.chargePowerW = 6922.15;
+    await clock.advance(10_000);
+    assert.ok(at('info').includes('Garage: charge resumed (not requested by HomeKit or Matter)'));
+    assert.ok(!at('info').some((line) => line.includes('requested by HomeKit') && !line.includes('not requested')));
+    assert.deepEqual(charger.writes, []);
+  });
+
+  it('pause from the Home app -> requested, transition labelled as the confirmed command, confirmed', async () => {
+    const { charger, clock, launch, outlet, at } = setup(true);
+    charger.chargeState = 2;
+    charger.chargePowerW = 6922.15;
+    await launch();
+    const service = outlet();
+    assert.ok(service);
+    await writeCharacteristic(service, C.On, false);
+    await writeCharacteristic(service, C.On, false); // duplicates from the Home app
+    await writeCharacteristic(service, C.On, false);
+    await clock.advance(0);
+    assert.deepEqual(charger.writes, [true]);
+    assert.deepEqual(at('info').filter((line) => line.startsWith('Garage: pause') || line.includes('charge paused')), [
+      'Garage: pause requested by HomeKit',
+      'Garage: charge paused (confirmed HomeKit command)',
+      'Garage: pause confirmed',
+    ]);
+    assert.deepEqual(at('warn'), []);
+  });
+});
+
