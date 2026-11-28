@@ -66,16 +66,18 @@ describe('LocalV2cClient against a simulated charger (127.0.0.1)', () => {
   });
 
   it('slow server (headers beyond the timeout) -> TimeoutError', async () => {
+    // The server would answer after 5 s; the client gives up at its 150 ms timeout. The bound (< 4 s) leaves a
+    // wide margin for a loaded machine while proving that the client did not wait for the answer.
     const { port } = await startServer((_req, res) => {
       setTimeout(() => {
         if (!res.destroyed) {
           res.end(CHARGING);
         }
-      }, 1000);
+      }, 5000).unref();
     });
     const started = Date.now();
     await assert.rejects(clientFor(port, 150).getRealTimeData(), TimeoutError);
-    assert.ok(Date.now() - started < 900, 'gave up at the timeout');
+    assert.ok(Date.now() - started < 4000, 'gave up at the timeout');
   });
 
   it('slow body (headers sent, body stalls) -> TimeoutError', async () => {

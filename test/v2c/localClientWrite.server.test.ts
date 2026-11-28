@@ -1,5 +1,6 @@
 // End-to-end write + read-back against a simulated charger (node:http on 127.0.0.1) that applies
-// Paused after a delay. Real Node fetch; the injected fetch only rewrites the origin.
+// Paused at a given read after the write (exact order, independent of the machine's speed) or after a
+// delay. Real Node fetch; the injected fetch only rewrites the origin.
 
 import { after, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -28,14 +29,24 @@ interface SimulatedCharger {
   paused: () => number;
 }
 
-/** applyDelayMs: delay before a write takes effect; undefined: writes are acknowledged but never applied. */
-async function simulatedCharger(applyDelayMs: number | undefined, writeStatus = 200, redirectWrites = false): Promise<SimulatedCharger> {
+/**
+ * When a write takes effect: `{ delayMs }` after its answer, `{ onRead: n }` when the n-th RealTimeData read after it
+ * is served (the reads before still show the old value), undefined: acknowledged but never applied.
+ */
+type Apply = { delayMs: number } | { onRead: number } | undefined;
+
+async function simulatedCharger(apply: Apply, writeStatus = 200, redirectWrites = false): Promise<SimulatedCharger> {
   let paused = 0;
+  let pending: { value: number; readsLeft: number } | undefined;
   const requests: string[] = [];
   const server = createServer((req, res) => {
     const url = req.url ?? '';
     requests.push(`${req.method} ${url}`);
     if (req.method === 'GET' && url === '/RealTimeData') {
+      if (pending !== undefined && --pending.readsLeft <= 0) {
+        paused = pending.value;
+        pending = undefined;
+      }
       const payload = JSON.parse(fixtureBody(LOCAL_RESPONSES.realtimeConnected)) as Record<string, unknown>;
       res.writeHead(200, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ ...payload, Paused: paused }));
@@ -49,10 +60,12 @@ async function simulatedCharger(applyDelayMs: number | undefined, writeStatus = 
         return;
       }
       const value = Number(match[1]);
-      if (applyDelayMs !== undefined) {
+      if (apply !== undefined && 'delayMs' in apply) {
         setTimeout(() => {
           paused = value;
-        }, applyDelayMs);
+        }, apply.delayMs);
+      } else if (apply !== undefined) {
+        pending = { value, readsLeft: apply.onRead };
       }
       res.writeHead(writeStatus, { 'content-type': 'text/plain' });
       res.end('OK');
@@ -76,16 +89,27 @@ function clientFor(port: number): LocalV2cClient {
 }
 
 describe('write and read-back against a simulated charger (127.0.0.1)', () => {
-  it('pause applied after a delay: confirmed by a later read-back', async () => {
-    const charger = await simulatedCharger(150);
+  it('pause applied at the 2nd read after the write: the first read-back still shows the old value, the 2nd confirms', async () => {
+    const charger = await simulatedCharger({ onRead: 2 });
     const client = clientFor(charger.port);
     const result = await client.setPaused(true);
     assert.equal(result.status, 200);
     assert.equal(result.contentType, 'text/plain');
     assert.equal(result.bodyBytes, 2);
-    const confirmation = await confirmPaused(() => client.getRealTimeData({ fresh: true }), true, { intervalMs: 100 });
+    const confirmation = await confirmPaused(() => client.getRealTimeData({ fresh: true }), true, { intervalMs: 50 });
     assert.equal(confirmation.confirmed, true);
-    assert.ok(confirmation.reads >= 2, `${confirmation.reads} reads: the first one still showed the old value`);
+    assert.equal(confirmation.reads, 2, 'not confirmed by the first read-back, which still showed the old value');
+    assert.equal(charger.paused(), 1);
+    assert.deepEqual(charger.requests, ['GET /write/Paused=1', 'GET /RealTimeData', 'GET /RealTimeData']);
+  });
+
+  it('pause applied after a short delay: confirmed in the end (the exact order is covered by the test above)', async () => {
+    const charger = await simulatedCharger({ delayMs: 20 });
+    const client = clientFor(charger.port);
+    await client.setPaused(true);
+    // A wide budget (up to 21 reads 100 ms apart) so that a loaded machine never runs out of reads
+    const confirmation = await confirmPaused(() => client.getRealTimeData({ fresh: true }), true, { intervalMs: 100, extraReads: 20 });
+    assert.equal(confirmation.confirmed, true);
     assert.equal(charger.paused(), 1);
     assert.deepEqual(charger.requests.filter((request) => request.includes('write')), ['GET /write/Paused=1']);
   });
@@ -105,7 +129,7 @@ describe('write and read-back against a simulated charger (127.0.0.1)', () => {
   });
 
   it('only the allowlisted paths ever reach the charger', async () => {
-    const charger = await simulatedCharger(0);
+    const charger = await simulatedCharger({ delayMs: 0 });
     const client = clientFor(charger.port);
     await client.setPaused(true);
     await client.setPaused(false);
@@ -116,7 +140,7 @@ describe('write and read-back against a simulated charger (127.0.0.1)', () => {
   });
 
   it('a redirected write is refused and not followed', async () => {
-    const charger = await simulatedCharger(0, 200, true);
+    const charger = await simulatedCharger({ delayMs: 0 }, 200, true);
     await assert.rejects(clientFor(charger.port).setPaused(true), NetworkError);
     assert.ok(!charger.requests.includes('GET /elsewhere'));
   });

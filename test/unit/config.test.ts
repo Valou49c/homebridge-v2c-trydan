@@ -207,6 +207,36 @@ describe('config.schema.json', () => {
     }
   });
 
+  it('required only in the JSON Schema array form (Homebridge verification); chargers need name and host', () => {
+    const schema = JSON.parse(readFileSync(new URL('../../../config.schema.json', import.meta.url), 'utf8')) as {
+      schema: { properties: { chargers: { items: { required?: unknown } } } };
+    };
+    const misplaced: string[] = [];
+    const walk = (node: unknown, path: string): void => {
+      if (Array.isArray(node)) {
+        node.forEach((item, index) => walk(item, `${path}[${index}]`));
+      } else if (typeof node === 'object' && node !== null) {
+        for (const [key, value] of Object.entries(node)) {
+          if (key === 'required' && !(Array.isArray(value) && value.every((entry) => typeof entry === 'string'))) {
+            misplaced.push(`${path}.required`);
+          }
+          walk(value, `${path}.${key}`);
+        }
+      }
+    };
+    walk(schema, '$');
+    assert.deepEqual(misplaced, []);
+    assert.deepEqual(schema.schema.properties.chargers.items.required, ['name', 'host']);
+    // Consistent with parseConfig: name and host are the fields whose absence makes an entry invalid
+    for (const field of ['name', 'host']) {
+      const entry: Record<string, string> = { name: 'Garage', host: '192.0.2.10' };
+      delete entry[field];
+      const result = parseConfig({ chargers: [entry] });
+      assert.deepEqual(result.config.chargers, [], field);
+      assert.deepEqual(result.errors.map((error) => `${error.field} ${error.reason}`), [`chargers[0].${field} MISSING`]);
+    }
+  });
+
   it('titles and descriptions in English (no French left in the form)', () => {
     const text = readFileSync(new URL('../../../config.schema.json', import.meta.url), 'utf8');
     assert.doesNotMatch(text.replace(/"(?:Français)"/g, ''), /[àâçéèêëîïôûùüÿœ«»]/i);

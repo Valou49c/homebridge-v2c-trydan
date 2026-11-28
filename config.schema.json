@@ -48,18 +48,17 @@
         "items": {
           "title": "Charger",
           "type": "object",
+          "required": ["name", "host"],
           "properties": {
             "name": {
               "title": "Name",
               "type": "string",
-              "required": true,
               "placeholder": "Garage charger",
               "description": "Name used in the Homebridge logs and as the name of the HomeKit accessory."
             },
             "host": {
               "title": "IP address or host name",
               "type": "string",
-              "required": true,
               "placeholder": "<charger-ip>",
               "pattern": "^[A-Za-z0-9.-]+$",
               "description": "Local IPv4 address (or host name) of the charger, without http:// or port. Reserve this address in your router's DHCP settings so that it never changes."

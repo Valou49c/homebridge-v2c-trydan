@@ -7,6 +7,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 changes; they are marked **Breaking**. 0.5.0 is the first version published on npm; the earlier ones were not
 published.
 
+## 0.5.1 - 2026-11-28
+
+### Fixed
+
+- `config.schema.json`: required fields declared with the JSON Schema array form (Homebridge verification check).
+- Tests that depended on the speed of the machine (write read-back, client timeout) are now independent of it.
+- `package.json`: `repository.url` in the form npm expects (`git+https://…`).
+
 ## 0.5.0 - 2026-11-28
 
 ### Added
