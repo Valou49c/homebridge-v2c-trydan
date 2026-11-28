@@ -288,7 +288,7 @@ describe('PauseController: symmetric logs for pause and resume', () => {
   it('every HomeKit set is traced at debug level on entry', async () => {
     const { display, controller, at } = setup();
     await controller.requestOn(true, display);
-    assert.ok(at('debug').includes('Garage: HomeKit set "Recharge autorisée" to on (cached: not paused)'));
+    assert.ok(at('debug').includes('Garage: HomeKit set "Charging allowed" to on (cached: not paused)'));
   });
 });
 

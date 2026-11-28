@@ -80,7 +80,7 @@ describe('V2CTrydanPlatform with enableControl on', () => {
     await clock.advance(600_000);
     assert.deepEqual(created, [{ host: '192.0.2.10', allowWrites: true }]);
     assert.ok(outlet());
-    assert.ok(at('info').includes('Garage: control enabled ("Recharge autorisée": pause and resume only)'));
+    assert.ok(at('info').includes('Garage: control enabled ("Charging allowed": pause and resume only)'));
     assert.deepEqual(charger.writes, [], 'no write without a HomeKit command');
     assert.ok(charger.reads > 50);
   });

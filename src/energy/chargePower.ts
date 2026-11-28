@@ -1,7 +1,7 @@
-// Charging power shown on the Matter accessory "Borne" (ADR 0003). Pure functions.
+// Charging power shown on the Matter charger accessory (ADR 0003). Pure functions.
 //
 // - Paused: 0 W. ChargePower keeps the pre-pause value for up to ~15 s after a pause (observed).
-// - Otherwise the raw ChargePower, without the 100 W threshold of "Recharge en cours": this is a measurement,
+// - Otherwise the raw ChargePower, without the 100 W threshold of "Charging": this is a measurement,
 //   not a state; a resumed charge showing 0 W for a few seconds is shown as 0 W.
 // - Voltage and current from phase L1 only when valid (single-phase charger observed).
 

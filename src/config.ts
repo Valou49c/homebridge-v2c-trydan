@@ -1,9 +1,11 @@
 // Plugin configuration (ADR 0001: local HTTP, no API key).
-// { "platform": "V2CTrydan", "name": "V2C Trydan",
+// { "platform": "V2CTrydan", "name": "V2C Trydan", "language": "en",
 //   "chargers": [ { "name": "Garage", "host": "<charger-ip>", "enableControl": false, "enableEnergy": false,
 //                   "enableHousePower": false } ],
 //   "pollIntervalSeconds": 10 }
 
+import { DEFAULT_LANGUAGE, isLanguage } from './i18n.js';
+import type { Language } from './i18n.js';
 import { V2cConfigError } from './v2c/errors.js';
 import { isValidHost } from './v2c/localClient.js';
 
@@ -19,7 +21,7 @@ export interface ChargerConfig {
   /** Exposes the charging power and energy over Matter (needs Matter on the bridge). False by default. */
   enableEnergy: boolean;
   /**
-   * Adds the Matter sensor "Maison" (house without the car; needs the V2C clamp meter). Only with enableEnergy.
+   * Adds the Matter sensor "House" (house without the car; needs the V2C clamp meter). Only with enableEnergy.
    * False by default.
    */
   enableHousePower: boolean;
@@ -29,6 +31,8 @@ export interface PluginConfig {
   /** Valid chargers only; invalid entries are reported in `errors` and skipped */
   chargers: ChargerConfig[];
   pollIntervalSeconds: number;
+  /** Names of the accessories and services created from now on ("en" by default); logs stay in English */
+  language: Language;
 }
 
 export interface ConfigParseResult {
@@ -107,6 +111,21 @@ function parsePollInterval(raw: unknown, errors: V2cConfigError[]): number {
   return raw;
 }
 
+function parseLanguage(raw: unknown, errors: V2cConfigError[]): Language {
+  if (raw === undefined) {
+    return DEFAULT_LANGUAGE;
+  }
+  if (typeof raw !== 'string') {
+    errors.push(new V2cConfigError('language', 'INVALID_TYPE'));
+    return DEFAULT_LANGUAGE;
+  }
+  if (!isLanguage(raw)) {
+    errors.push(new V2cConfigError('language', 'UNSUPPORTED_VALUE'));
+    return DEFAULT_LANGUAGE;
+  }
+  return raw;
+}
+
 /**
  * Validates the platform configuration. Never throws: invalid entries are skipped and reported
  * as V2cConfigError (field path and short reason, never the value entered).
@@ -115,7 +134,7 @@ export function parseConfig(raw: unknown): ConfigParseResult {
   const errors: V2cConfigError[] = [];
   if (!isRecord(raw)) {
     errors.push(new V2cConfigError('(config)', 'INVALID_TYPE'));
-    return { config: { chargers: [], pollIntervalSeconds: DEFAULT_POLL_INTERVAL_S }, errors };
+    return { config: { chargers: [], pollIntervalSeconds: DEFAULT_POLL_INTERVAL_S, language: DEFAULT_LANGUAGE }, errors };
   }
 
   const chargers: ChargerConfig[] = [];
@@ -142,5 +161,6 @@ export function parseConfig(raw: unknown): ConfigParseResult {
   }
 
   const pollIntervalSeconds = parsePollInterval(raw.pollIntervalSeconds, errors);
-  return { config: { chargers, pollIntervalSeconds }, errors };
+  const language = parseLanguage(raw.language, errors);
+  return { config: { chargers, pollIntervalSeconds, language }, errors };
 }

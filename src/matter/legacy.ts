@@ -21,10 +21,10 @@ export interface RetiredAccessory {
 }
 
 export const LEGACY_ACCESSORIES: readonly RetiredAccessory[] = Object.freeze([
-  /** "Voiture", OnOffOutlet with power and energy, 0.1.0 to 0.2.0: its energy goes to "Borne" */
+  /** "Voiture", OnOffOutlet with power and energy, 0.1.0 to 0.2.0: its energy goes to the charger accessory */
   { suffix: ':energy-charge', name: 'Voiture', total: 'chargeWh', reason: 'replaced in 0.3.0' },
   /** "Maison", always-on OnOffOutlet with power and energy, 0.2.0 only: its energy goes to houseWh */
   { suffix: ':energy-house', name: 'Maison', total: 'houseWh', reason: 'replaced in 0.3.0' },
-  /** "Voiture", OnOffOutlet without measurement, 0.3.0 only: replaced by the measuring outlet "Borne" */
-  { suffix: ':control-car', name: 'Voiture', total: undefined, reason: 'replaced by the outlet "Borne" in 0.4.0' },
+  /** "Voiture", OnOffOutlet without measurement, 0.3.0 only: replaced by the measuring charger outlet */
+  { suffix: ':control-car', name: 'Voiture', total: undefined, reason: 'replaced by the measuring charger outlet in 0.4.0' },
 ]);

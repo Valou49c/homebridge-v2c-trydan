@@ -46,7 +46,7 @@ export type InvalidPayloadReason =
   | 'MISSING_FIELD'
   | 'INVALID_FIELD';
 
-export type ConfigErrorReason = 'MISSING' | 'INVALID_TYPE' | 'INVALID_HOST' | 'DUPLICATE_HOST' | 'OUT_OF_RANGE';
+export type ConfigErrorReason = 'MISSING' | 'INVALID_TYPE' | 'INVALID_HOST' | 'DUPLICATE_HOST' | 'OUT_OF_RANGE' | 'UNSUPPORTED_VALUE';
 
 /** A problem in the plugin configuration. Never contains the value entered by the user. */
 export class V2cConfigError extends V2cError {

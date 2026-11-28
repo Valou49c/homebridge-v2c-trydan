@@ -13,10 +13,10 @@ export const MIN_WRITE_INTERVAL_MS = 15 * 60 * 1000;
 const FORMAT_VERSION = 1;
 
 export interface EnergyRecord {
-  /** Cumulative charging energy ("Borne"; "Voiture" in 0.1/0.2), Wh */
+  /** Cumulative charging energy (charger accessory; "Voiture" in 0.1/0.2), Wh */
   chargeWh: number;
   /**
-   * Cumulative house energy without the car ("Maison", since 0.2.0), Wh. Kept unchanged while enableHousePower
+   * Cumulative house energy without the car (house sensor, since 0.2.0), Wh. Kept unchanged while enableHousePower
    * is off (0.4.0). Optional: a 0.1.x file has none, and a 0.1.x plugin drops it at its next write (same format
    * version, unknown fields are not kept).
    */

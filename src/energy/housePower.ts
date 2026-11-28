@@ -1,4 +1,4 @@
-// House consumption without the car, shown on the Matter sensor "Maison" (ADR 0003; enableHousePower since 0.4.0). Pure, no I/O.
+// House consumption without the car, shown on the Matter house sensor (ADR 0003; enableHousePower since 0.4.0). Pure, no I/O.
 //
 // With the V2C clamp meter, HousePower is the total grid power, car included (= GridPower), also while
 // charging: checked during a charge, HousePower - ChargePower gave the same house value as the V2C app
@@ -31,7 +31,7 @@ function plausible(value: number | undefined): value is number {
 /**
  * House consumption without the car, in W; undefined when HousePower (or, for subtract, ChargePower) is
  * missing or not plausible. Subtract uses the raw ChargePower, the value HousePower would include (not the
- * 0 W shown by "Borne" while paused).
+ * 0 W shown by the charger accessory while paused).
  */
 export function housePowerW(state: HouseInputs, strategy: HouseStrategy = HOUSE_POWER_STRATEGY): number | undefined {
   const house = state.housePowerW;
@@ -108,7 +108,7 @@ export class HouseSmoother {
   }
 }
 
-/** Matter ElectricalPowerMeasurement values of "Maison": power only (no house voltage or current is known). */
+/** Matter ElectricalPowerMeasurement values of the house sensor: power only (no house voltage or current is known). */
 export function matterHouseValues(powerW: number | undefined): MatterPowerValues {
   return { activePower: powerW === undefined ? null : milli(powerW), voltage: null, activeCurrent: null };
 }

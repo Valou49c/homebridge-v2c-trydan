@@ -1,4 +1,4 @@
-# ADR 0003: Charging power and energy over Matter ("Borne", "Maison")
+# ADR 0003: Charging power and energy over Matter ("Charger", "House")
 
 - Status: **Accepted** (0.1.0; revised in 0.2.0, 0.3.0 and 0.4.0). The current layout is the one of 0.4.0, described
   in "Decision"; "History" explains how it was reached.
@@ -26,14 +26,14 @@ car, and the cumulative charging energy for the Energy view.
    `api.matter` only when `api.isMatterEnabled()` is true and Homebridge is 2.5.0 or later (the Matter API it was
    built and tested against); otherwise it logs one info line (only if `enableEnergy` is set) and runs no Matter
    code. No new dependency.
-2. **"Borne" with `enableControl`**: one Matter `OnOffOutlet` **with measurement** (power: 0 W while paused, otherwise
+2. **"Charger" with `enableControl`**: one Matter `OnOffOutlet` **with measurement** (power: 0 W while paused, otherwise
    the raw `ChargePower`, L1 voltage and current; cumulative charging energy) **and** pause/resume through the same
    `PauseController` as the HomeKit outlet (same allowlist, read-back, 5 s rule, duplicates; [ADR 0002](0002-write-policy.md)).
    `BUSY` and `RATE_LIMITED` answer `Busy`, other refusals `Failure`, and the OnOff state stays as it was. It is the
    only measuring accessory of the charge, so it is counted once in the "Power" summary.
-3. **"Borne" without `enableControl`**: an `ElectricalSensor` with the same measurement and no command, so that no
+3. **"Charger" without `enableControl`**: an `ElectricalSensor` with the same measurement and no command, so that no
    outlet exists without an action.
-4. **"Maison"**: an `ElectricalSensor`, house without the car, created only with the per-charger option
+4. **"House"**: an `ElectricalSensor`, house without the car, created only with the per-charger option
    `enableHousePower` (and `enableEnergy`). Formula `max(0, HousePower − ChargePower)`, isolated in one pure function
    (`src/energy/housePower.ts`, `HOUSE_POWER_STRATEGY = 'subtract'`, an internal constant), confirmed during a charge
    against the V2C app, which computes the house the same way. After a change of `paused`, of `ChargeState`, or a
@@ -53,7 +53,11 @@ car, and the cumulative charging energy for the Energy view.
    at the end of a charging session and at shutdown. On start the total is the larger of the file and Homebridge's
    cached Matter state: **the counter never goes back**. With `enableHousePower` off, `houseWh` is kept (not fed, not
    erased). The energy attribute is pushed at most every 60 s.
-9. **The HomeKit outlet "Recharge autorisée" is kept**; a command from either side updates both.
+9. **The HomeKit outlet "Charging allowed" is kept**; a command from either side updates both.
+10. **Names by language** (option `language`, English by default, French, Spanish; `src/i18n.ts`): only for the
+    accessories created. A cached Matter accessory is registered again under its cached name (Homebridge would
+    otherwise take the new one), so a change of language renames nothing in the Home app; UUIDs never depend on a
+    name. Versions up to 0.4.0 used the French names "Borne" and "Maison".
 
 ## Alternatives considered
 
@@ -61,7 +65,7 @@ car, and the cumulative charging energy for the Energy view.
 - **`EnergyEvse` device type**: no source on how the Home app displays it.
 - **A measuring outlet next to a measuring sensor for the charge**: rejected; the "Power" summary adds up everything
   that measures in a room, so the charge would be counted twice.
-- **"Maison" as an always-on outlet** (0.2.0): its tile shows watts, but an outlet that refuses `off` looks broken and
+- **The house as an always-on outlet** (0.2.0): its tile shows watts, but an outlet that refuses `off` looks broken and
   Siri's "turn off all the outlets" fails on it.
 
 ## History
@@ -73,9 +77,9 @@ car, and the cumulative charging energy for the Energy view.
   (with HAP it re-sends a refused write until it is applied).
 - **0.2.0**: "Maison" as an always-on outlet, with the formula still unconfirmed and the smoothing.
 - **0.3.0**: two sensors "Borne" and "Maison" and an outlet "Voiture" without measurement, to avoid counting the charge
-  twice. Observed with iOS 27.2.1: a sensor is a tile marked "Non géré" (watts in its details), can be hidden from the
-  home view, and counts in the "Power" summary of its room and home.
-- **0.4.0**: two "Non géré" tiles and an outlet without watts looked broken for a published plugin, and the house
+  twice. Observed with iOS 27.2.1: a sensor is a tile marked as not supported ("Non géré", watts in its details),
+  can be hidden from the home view, and counts in the "Power" summary of its room and home.
+- **0.4.0**: two "not supported" tiles and an outlet without watts looked broken for a published plugin, and the house
   needs the clamp meter: "Borne" becomes a measuring outlet with `enableControl`, "Maison" needs `enableHousePower`,
   "Voiture" is removed.
 
@@ -96,9 +100,9 @@ written at once; the removal waits for these reads (tested, including a slow rea
 | `:energy-charge` "Voiture" (0.1/0.2) | always | `chargeWh` |
 | `:energy-house` "Maison" outlet (0.2) | always | `houseWh` (kept even without `enableHousePower`) |
 | `:control-car` "Voiture" (0.3.0) | always | nothing to carry |
-| `:energy-charger-sensor` "Borne" | `enableControl` on | `chargeWh` (outlet "Borne") |
-| `:energy-charger-outlet` "Borne" | `enableControl` off | `chargeWh` (sensor "Borne") |
-| `:energy-house-sensor` "Maison" | `enableHousePower` off | `houseWh` (kept) |
+| `:energy-charger-sensor` charger sensor | `enableControl` on | `chargeWh` (charger outlet) |
+| `:energy-charger-outlet` charger outlet | `enableControl` off | `chargeWh` (charger sensor) |
+| `:energy-house-sensor` house sensor | `enableHousePower` off | `houseWh` (kept) |
 
 In the Home app a removed accessory disappears with its room, favorite and automations; the new ones are placed again
 by hand (README, "Migration from 0.1, 0.2 or 0.3"). The Energy view history of a removed accessory is not carried
@@ -108,5 +112,5 @@ over (hypothesis: it is Apple's data).
 
 - Nothing changes on a bridge without Matter.
 - Enabling it needs "Enable Matter" on the bridge or child bridge and a Matter pairing.
-- Home app limitations with iOS 27.2.1 (sensors "Non géré", "Borne" missing from the home's "Power" details, energy
+- Home app limitations with iOS 27.2.1 (sensors shown as not supported, "Charger" missing from the home's "Power" details, energy
   not shown in the accessory details) are documented in the README; the plugin does not work around them.

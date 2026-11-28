@@ -2,6 +2,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { CHARGING_SUBTYPE, CONTROL_SUBTYPE, ChargerAccessory, PLUGGED_SUBTYPE } from '../../src/homekit/chargerAccessory.js';
+import { NAMES as LANGUAGE_NAMES } from '../../src/i18n.js';
+import type { Names } from '../../src/i18n.js';
 import { parseRealTimeData } from '../../src/v2c/parseRealTimeData.js';
 import type { RealTimeReading } from '../../src/v2c/types.js';
 import { LOCAL_RESPONSES, fixtureBody } from '../fixtures/v2c/responses.js';
@@ -46,8 +48,8 @@ describe('ChargerAccessory (real HAP services)', () => {
     assert.equal(info.getCharacteristic(C.Manufacturer).value, 'V2C');
     assert.equal(info.getCharacteristic(C.Model).value, 'Trydan');
     assert.equal(info.getCharacteristic(C.SerialNumber).value, 'SERIAL_1');
-    assert.equal(plugged.displayName, 'Véhicule branché');
-    assert.equal(charging.displayName, 'Recharge en cours');
+    assert.equal(plugged.displayName, 'Vehicle plugged in', 'English by default');
+    assert.equal(charging.displayName, 'Charging');
     const occupancySensors = platformAccessory.services.filter((service) => service.UUID === S.OccupancySensor.UUID);
     assert.equal(occupancySensors.length, 2);
     for (const service of occupancySensors) {
@@ -122,7 +124,7 @@ describe('ChargerAccessory (real HAP services)', () => {
   });
 });
 
-describe('ChargerAccessory outlet "Recharge autorisée"', () => {
+describe('ChargerAccessory outlet "Charging allowed"', () => {
   function withControl(requestOn: (on: boolean) => Promise<void>, existing?: FakePlatformAccessory) {
     const platformAccessory = existing ?? new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
     const requests: boolean[] = [];
@@ -150,7 +152,7 @@ describe('ChargerAccessory outlet "Recharge autorisée"', () => {
   it('present with control: On = not paused, OutletInUse = Charging', async () => {
     const { handler, outlet } = withControl(async () => undefined);
     assert.ok(outlet);
-    assert.equal(outlet.displayName, 'Recharge autorisée');
+    assert.equal(outlet.displayName, 'Charging allowed');
     await assert.rejects(readCharacteristic(outlet, C.On), (error) => error === hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     handler.update(reading(LOCAL_RESPONSES.realtimeCharging));
     assert.equal(await readCharacteristic(outlet, C.On), true);
@@ -243,29 +245,48 @@ describe('ChargerAccessory "Recharge en cours" and OutletInUse after a pause (re
 });
 
 describe('ChargerAccessory ConfiguredName', () => {
-  const NAMES: [string, string][] = [[PLUGGED_SUBTYPE, 'Véhicule branché'], [CHARGING_SUBTYPE, 'Recharge en cours']];
-
-  function build(accessory: FakePlatformAccessory) {
+  function build(accessory: FakePlatformAccessory, names?: Readonly<Names>, control = true) {
     return new ChargerAccessory({
       hap: hap as never, accessory: asPlatformAccessory(accessory), serial: 'SERIAL_1', isFresh: () => true,
-      control: { requestOn: async () => undefined },
+      control: control ? { requestOn: async () => undefined } : undefined, names,
     });
   }
 
-  it('new accessory: ConfiguredName set to the French names on the three services, once', () => {
-    const accessory = new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
-    build(accessory);
-    build(accessory);
-    const services: [hap.Service | undefined, string][] = [
-      ...NAMES.map(([subtype, name]) => [accessory.getServiceById(S.OccupancySensor, subtype), name] as [hap.Service | undefined, string]),
-      [accessory.getServiceById(S.Outlet, CONTROL_SUBTYPE), 'Recharge autorisée'],
-    ];
-    for (const [service, name] of services) {
+  /** [service, Name, ConfiguredName] of the three services */
+  function namesOf(accessory: FakePlatformAccessory): [unknown, unknown][] {
+    return [accessory.getServiceById(S.OccupancySensor, PLUGGED_SUBTYPE), accessory.getServiceById(S.OccupancySensor, CHARGING_SUBTYPE),
+      accessory.getServiceById(S.Outlet, CONTROL_SUBTYPE)].map((service) => {
       assert.ok(service);
-      assert.equal(service.getCharacteristic(C.ConfiguredName).value, name);
-      assert.equal(service.getCharacteristic(C.Name).value, name);
       assert.equal(service.characteristics.filter((characteristic) => characteristic.UUID === C.ConfiguredName.UUID).length, 1);
+      return [service.getCharacteristic(C.Name).value, service.getCharacteristic(C.ConfiguredName).value];
+    });
+  }
+
+  it('new accessory: Name and ConfiguredName in the language (English by default), once', () => {
+    for (const [names, expected] of [[undefined, LANGUAGE_NAMES.en], [LANGUAGE_NAMES.en, LANGUAGE_NAMES.en], [LANGUAGE_NAMES.fr, LANGUAGE_NAMES.fr],
+      [LANGUAGE_NAMES.es, LANGUAGE_NAMES.es]] as const) {
+      const accessory = new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
+      build(accessory, names);
+      build(accessory, names);
+      assert.deepEqual(namesOf(accessory), [[expected.plugged, expected.plugged], [expected.charging, expected.charging],
+        [expected.control, expected.control]]);
+      assert.equal(accessory.displayName, 'Garage', 'the accessory keeps the name of the configuration');
     }
+  });
+
+  it('cached services keep their names when the language changes; a service added later takes the new language', () => {
+    const accessory = new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
+    build(accessory, LANGUAGE_NAMES.fr, false);
+    const restored = accessory.restoredFromCache();
+    const handler = build(restored, LANGUAGE_NAMES.en, true);
+    const fr = LANGUAGE_NAMES.fr;
+    const en = LANGUAGE_NAMES.en;
+    assert.deepEqual(namesOf(restored), [[fr.plugged, fr.plugged], [fr.charging, fr.charging], [en.control, en.control]]);
+    assert.equal(handler.outletName, en.control);
+    const again = restored.restoredFromCache();
+    assert.equal(build(again, LANGUAGE_NAMES.es).outletName, en.control, 'restored outlet: its name, for the logs too');
+    assert.deepEqual(namesOf(again), [[fr.plugged, fr.plugged], [fr.charging, fr.charging], [en.control, en.control]]);
+    assert.equal(build(again.restoredFromCache(), LANGUAGE_NAMES.es, false).outletName, en.control, 'removed outlet: its name');
   });
 
   it('a name chosen in the Home app survives the accessory cache and a restart', async () => {
@@ -278,16 +299,19 @@ describe('ChargerAccessory ConfiguredName', () => {
     const restored = accessory.restoredFromCache();
     build(restored);
     assert.equal(restored.getServiceById(S.Outlet, CONTROL_SUBTYPE)?.getCharacteristic(C.ConfiguredName).value, 'Charge voiture');
-    assert.equal(restored.getServiceById(S.OccupancySensor, PLUGGED_SUBTYPE)?.getCharacteristic(C.ConfiguredName).value, 'Véhicule branché');
+    assert.equal(restored.getServiceById(S.OccupancySensor, PLUGGED_SUBTYPE)?.getCharacteristic(C.ConfiguredName).value, 'Vehicle plugged in');
   });
 
-  it('an accessory cached by 0.0.1 (no ConfiguredName) gets it on restore', () => {
-    const old = new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
-    old.addService(S.Outlet, 'Recharge autorisée', CONTROL_SUBTYPE);
-    const outlet = old.getServiceById(S.Outlet, CONTROL_SUBTYPE);
-    assert.ok(outlet);
-    assert.equal(outlet.testCharacteristic(C.ConfiguredName), false);
-    build(old);
-    assert.equal(outlet.getCharacteristic(C.ConfiguredName).value, 'Recharge autorisée');
+  it('an accessory cached by 0.0.1 (no ConfiguredName) gets it from its existing Name, whatever the language', () => {
+    for (const names of [undefined, LANGUAGE_NAMES.es]) {
+      const old = new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
+      old.addService(S.Outlet, 'Recharge autorisée', CONTROL_SUBTYPE);
+      const outlet = old.getServiceById(S.Outlet, CONTROL_SUBTYPE);
+      assert.ok(outlet);
+      assert.equal(outlet.testCharacteristic(C.ConfiguredName), false);
+      build(old, names);
+      assert.equal(outlet.getCharacteristic(C.ConfiguredName).value, 'Recharge autorisée');
+      assert.equal(outlet.getCharacteristic(C.Name).value, 'Recharge autorisée');
+    }
   });
 });

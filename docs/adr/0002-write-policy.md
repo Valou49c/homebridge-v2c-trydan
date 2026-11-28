@@ -20,8 +20,8 @@ new value confirms it.
    compiled `dist/`. Adding a keyword requires a new decision.
 2. **Disabled by default**: per charger option `enableControl` (false). When off, the client is built without
    `allowWrites` (any write is refused with `V2C_WRITE_DISABLED`) and no control is exposed.
-3. **Only an explicit command from the Home app writes**: `onSet` of the HomeKit outlet "Recharge autorisée", or the
-   OnOff handlers of the Matter outlet "Borne", which call the same controller ([ADR 0003](0003-energy-over-matter.md)).
+3. **Only an explicit command from the Home app writes**: `onSet` of the HomeKit outlet "Charging allowed", or the
+   OnOff handlers of the Matter outlet "Charger", which call the same controller ([ADR 0003](0003-energy-over-matter.md)).
    Never polling, startup, cache restoration or configuration changes.
 4. **Refusals** ("No Response"): charger offline, stale cache, a command already being applied (write or its
    verification), or less than 5 s since the previous write. Same value as the cache: nothing sent. With HomeKit a
@@ -53,7 +53,7 @@ new value confirms it.
 ## Findings of the real tests
 
 - Every write answered **HTTP 200, body `OK`** in about 100 ms and was **confirmed at the first read-back**.
-- `ChargeState` stays `2` (state C) while paused at 0 W. "Recharge en cours" and `OutletInUse` therefore require
+- `ChargeState` stays `2` (state C) while paused at 0 W. "Charging" and `OutletInUse` therefore require
   state C, not paused and at least 100 W (`isActivelyCharging`), not state C alone.
 - The plugin never writes `Timer`; the charger schedule is managed by the V2C app and the physical button. A manual
   start (V2C app or button) disables it (`Timer` 0) and a stop with the button re-enables it (`Timer` 1). A `Paused`

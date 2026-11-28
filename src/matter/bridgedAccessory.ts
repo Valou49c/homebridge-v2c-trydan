@@ -1,5 +1,5 @@
-// Shared part of the Matter accessories (ADR 0003, 0.4.0): "Borne" (OnOffOutlet with measurement, or
-// ElectricalSensor without enableControl) and "Maison" (ElectricalSensor). State, pushes to Homebridge
+// Shared part of the Matter accessories (ADR 0003, 0.4.0): the charger (OnOffOutlet with measurement, or
+// ElectricalSensor without enableControl) and the house (ElectricalSensor). State, pushes to Homebridge
 // (reachability on change, power on change, energy at most every 60 s, OnOff when the subclass allows it) and
 // logging of failed pushes. No request and no URL here.
 
@@ -41,7 +41,7 @@ export function withoutStack(error: Error): Error {
 export interface BridgedAccessoryOptions {
   matter: MatterLike;
   uuid: string;
-  /** Name shown in the Home app ("Borne", "Maison") */
+  /** Name shown in the Home app (src/i18n.ts, or the cached accessory's name) */
   displayName: string;
   /** Charger name, for logs */
   chargerName: string;

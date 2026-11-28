@@ -47,7 +47,7 @@ describe('commandTrace', () => {
 });
 
 describe('HAP onSet trace', () => {
-  it('every set of "Recharge autorisée" is traced at debug level with a hashed connection tag, never the address', async () => {
+  it('every set of "Charging allowed" is traced at debug level with a hashed connection tag, never the address', async () => {
     const fake = createApi();
     const { log, at } = createLog();
     const clock = new FakeClock();
@@ -68,7 +68,7 @@ describe('HAP onSet trace', () => {
     const tag = connectionTag('session-uuid-1');
     assert.equal(traces.length, 2);
     const time = '\\d{2}:\\d{2}:\\d{2}\\.\\d{3}';
-    assert.match(traces[0] ?? '', new RegExp(`^Garage: HomeKit set "Recharge autorisée" off received at ${time} \\[conn ${tag}\\]: accepted in \\d+ ms$`));
+    assert.match(traces[0] ?? '', new RegExp(`^Garage: HomeKit set "Charging allowed" off received at ${time} \\[conn ${tag}\\]: accepted in \\d+ ms$`));
     assert.match(traces[1] ?? '', /: refused \(RATE_LIMITED\) in \d+ ms$/);
     assert.ok(!at('debug').concat(at('info'), at('warn')).some((line) => line.includes('192.0.2.99') || line.includes('session-uuid-1')));
     assert.ok(!at('info').some((line) => line.includes('received at')));

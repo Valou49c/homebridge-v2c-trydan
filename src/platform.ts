@@ -13,7 +13,9 @@ import type { ChargeControl } from './homekit/chargerAccessory.js';
 import { outletOnValue } from './homekit/mapping.js';
 import type { BridgedAccessory, MatterLike } from './matter/bridgedAccessory.js';
 import { CHARGER_OUTLET_UUID_SUFFIX, ChargerOutlet } from './matter/chargerOutlet.js';
-import { CHARGER_NAME, CHARGER_UUID_SUFFIX, EnergySensor, HOUSE_NAME, HOUSE_UUID_SUFFIX } from './matter/energySensor.js';
+import { CHARGER_UUID_SUFFIX, EnergySensor, HOUSE_UUID_SUFFIX } from './matter/energySensor.js';
+import { NAMES, namesFor } from './i18n.js';
+import type { Names } from './i18n.js';
 import { LEGACY_ACCESSORIES } from './matter/legacy.js';
 import type { RetiredAccessory } from './matter/legacy.js';
 import { ChargerPoller, STALE_AFTER_INTERVALS, realScheduler } from './polling/poller.js';
@@ -28,8 +30,6 @@ import type { RealTimeReading } from './v2c/types.js';
 /** Homebridge version whose Matter API (electrical measurement clusters, cache semantics) the plugin was built against */
 export const MIN_MATTER_HOMEBRIDGE = '2.5.0';
 
-const MATTER_SOURCE: CommandSource = Object.freeze({ origin: 'Matter', control: CHARGER_NAME });
-const ENERGY_ACCESSORIES = `"${CHARGER_NAME}" and "${HOUSE_NAME}"`;
 
 /** A replaced accessory of this charger, with its UUID */
 type Retired = RetiredAccessory & { uuid: string; legacy: boolean };
@@ -50,15 +50,15 @@ export interface PlatformDeps {
 interface EnergyBinding {
   /** Store key: the hashed serial */
   key: string;
-  /** "Borne": charging power and energy (chargeWh); the outlet with enableControl, otherwise the sensor */
+  /** Charger accessory: charging power and energy (chargeWh); the outlet with enableControl, otherwise the sensor */
   charger: ChargerOutlet | EnergySensor;
   integrator: EnergyIntegrator;
-  /** "Maison": house without the car, smoothed (houseWh); only with enableHousePower */
+  /** House sensor: house without the car, smoothed (houseWh); only with enableHousePower */
   house: EnergySensor | undefined;
   /** Always present: without enableHousePower it is not fed, and houseWh is kept as it was */
   houseIntegrator: EnergyIntegrator;
   smoother: HouseSmoother;
-  /** Replaced accessories of this charger (earlier versions, or the other "Borne" type, or "Maison" when off) */
+  /** Replaced accessories of this charger (earlier versions, or the other charger type, or the house sensor when off) */
   retired: Retired[];
   /** Settles once the replaced totals have been read and the accessories registered (never rejects) */
   ready: Promise<void>;
@@ -120,6 +120,8 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
   #now: () => number = () => Date.now();
   #scheduler: Scheduler = realScheduler;
   #intervalMs = 0;
+  /** Names of the accessories and services created now (option language); cached ones keep theirs */
+  #names: Readonly<Names> = NAMES.en;
 
   constructor(
     public readonly log: Logging,
@@ -138,6 +140,7 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
       this.log.warn(`${error.message}: this setting is ignored or corrected.`);
     }
     this.settings = parsed;
+    this.#names = namesFor(parsed.language);
 
     this.api.on('didFinishLaunching', () => this.#start(parsed));
     this.api.on('shutdown', () => this.#stop());
@@ -261,15 +264,15 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
     }
     if (!enabled) {
       if (wanted > 0) {
-        this.log.info('enableEnergy is set but Matter is not enabled on this bridge: the energy accessories '
-          + `${ENERGY_ACCESSORIES} are not created (enable Matter on the child bridge to use them)`);
+        this.log.info('enableEnergy is set but Matter is not enabled on this bridge: the Matter energy accessories '
+          + 'are not created (enable Matter on the child bridge to use them)');
       }
       return;
     }
     if (this.api.versionGreaterOrEqual?.(MIN_MATTER_HOMEBRIDGE) !== true) {
       if (wanted > 0) {
         this.log.info(`enableEnergy needs Homebridge ${MIN_MATTER_HOMEBRIDGE} or later (Matter API): `
-          + `the energy accessories ${ENERGY_ACCESSORIES} are not created`);
+          + 'the Matter energy accessories are not created');
       }
       return;
     }
@@ -284,8 +287,8 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
       onError: (operation, error) => this.log.warn(`Energy totals could not be ${operation === 'read' ? 'read' : 'saved'} (${describeError(error)})`),
     });
     this.#energyStore.load();
-    this.log.info(`Energy over Matter enabled for ${wanted} charger(s) ("${CHARGER_NAME}": outlet with enableControl, `
-      + `sensor otherwise; sensor "${HOUSE_NAME}" with enableHousePower)`);
+    this.log.info(`Energy over Matter enabled for ${wanted} charger(s) (charger: outlet with enableControl, `
+      + 'sensor otherwise; house sensor with enableHousePower)');
   }
 
   #context(accessory: PlatformAccessory): ChargerContext {
@@ -306,12 +309,13 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
       isFresh: () => binding.poller.isFresh(),
       control: this.#hapControl(binding),
       trace: { log: this.log, name: binding.charger.name, origin: 'HomeKit' },
+      names: this.#names,
     });
     if (handler.removedOutlet) {
-      this.log.info(`${binding.charger.name}: "Recharge autorisée" removed (enableControl is off)`);
+      this.log.info(`${binding.charger.name}: "${handler.outletName}" removed (enableControl is off)`);
       this.api.updatePlatformAccessories([accessory]);
     } else if (binding.controller !== undefined) {
-      this.log.info(`${binding.charger.name}: control enabled ("Recharge autorisée": pause and resume only)`);
+      this.log.info(`${binding.charger.name}: control enabled ("${handler.outletName}": pause and resume only)`);
     }
     return handler;
   }
@@ -358,7 +362,9 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
 
   #hapControl(binding: Binding): ChargeControl | undefined {
     const controller = binding.controller;
-    return controller === undefined ? undefined : { requestOn: (on) => controller.requestOn(on, this.#display(binding)) };
+    return controller === undefined ? undefined : {
+      requestOn: (on, _display, name) => controller.requestOn(on, this.#display(binding), { origin: 'HomeKit', control: name }),
+    };
   }
 
   #onPollFailure(binding: Binding): void {
@@ -373,8 +379,8 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
   }
 
   /**
-   * Creates the Matter accessories of an identified charger (enableEnergy, Matter enabled): "Borne" (the outlet
-   * with enableControl, otherwise the sensor) and the sensor "Maison" with enableHousePower.
+   * Creates the Matter accessories of an identified charger (enableEnergy, Matter enabled): the charger (the outlet
+   * with enableControl, otherwise the sensor) and the house sensor with enableHousePower.
    */
   #bindEnergy(binding: Binding, deviceUuidSeed: string, serial: string, firmware: string | undefined): void {
     const matter = this.#matter;
@@ -384,19 +390,24 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
     }
     const chargerName = binding.charger.name;
     const uuidOf = (suffix: string) => matter.uuid.generate(deviceUuidSeed + suffix);
-    const sensor = (displayName: string, suffix: string, serialSuffix: string) => new EnergySensor({
-      matter, uuid: uuidOf(suffix), displayName, serial, serialSuffix, chargerName, firmware, log: this.log, now: this.#now,
+    // A cached accessory keeps the name it has (also in Homebridge's cache, which takes the registered one); the
+    // language only names the accessories created now. UUIDs never depend on a name.
+    const nameOf = (suffix: string, name: string) => this.#matterCache.get(uuidOf(suffix))?.displayName ?? name;
+    const sensor = (suffix: string, name: string, serialSuffix: string) => new EnergySensor({
+      matter, uuid: uuidOf(suffix), displayName: nameOf(suffix, name), serial, serialSuffix, chargerName, firmware, log: this.log, now: this.#now,
     });
     const controller = binding.controller;
-    const charger = controller === undefined ? sensor(CHARGER_NAME, CHARGER_UUID_SUFFIX, 'charger') : new ChargerOutlet({
+    const outletName = nameOf(CHARGER_OUTLET_UUID_SUFFIX, this.#names.charger);
+    const matterSource: CommandSource = Object.freeze({ origin: 'Matter', control: outletName });
+    const charger = controller === undefined ? sensor(CHARGER_UUID_SUFFIX, this.#names.charger, 'charger') : new ChargerOutlet({
       matter,
       uuid: uuidOf(CHARGER_OUTLET_UUID_SUFFIX),
-      displayName: CHARGER_NAME,
+      displayName: outletName,
       serial,
       chargerName,
       firmware,
       control: {
-        requestOn: (on) => controller.requestOn(on, this.#display(binding), MATTER_SOURCE),
+        requestOn: (on) => controller.requestOn(on, this.#display(binding), matterSource),
         cachedPaused: () => binding.poller.lastReading?.state.paused,
       },
       log: this.log,
@@ -408,21 +419,25 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
     const saved = store.get(serial);
     const maxGapMs = 3 * this.#intervalMs;
     // Accessories of this charger that the current options do not use: removed, after their energy is read
+    const houseName = nameOf(HOUSE_UUID_SUFFIX, this.#names.house);
     const unused: RetiredAccessory[] = controller === undefined
-      ? [{ suffix: CHARGER_OUTLET_UUID_SUFFIX, name: CHARGER_NAME, total: 'chargeWh', reason: 'replaced by the sensor "Borne", enableControl is off' }]
-      : [{ suffix: CHARGER_UUID_SUFFIX, name: CHARGER_NAME, total: 'chargeWh', reason: 'replaced by the outlet "Borne", enableControl is on' }];
+      ? [{ suffix: CHARGER_OUTLET_UUID_SUFFIX, name: outletName, total: 'chargeWh',
+        reason: `replaced by the sensor "${charger.displayName}", enableControl is off` }]
+      : [{ suffix: CHARGER_UUID_SUFFIX, name: nameOf(CHARGER_UUID_SUFFIX, this.#names.charger), total: 'chargeWh',
+        reason: `replaced by the outlet "${charger.displayName}", enableControl is on` }];
     if (!houseEnabled) {
-      unused.push({ suffix: HOUSE_UUID_SUFFIX, name: HOUSE_NAME, total: 'houseWh', reason: 'enableHousePower is off' });
+      unused.push({ suffix: HOUSE_UUID_SUFFIX, name: houseName, total: 'houseWh', reason: 'enableHousePower is off' });
     }
+    // Names in the logs: the cached accessory's own name when there is one
     const retired: Retired[] = [
-      ...LEGACY_ACCESSORIES.map((entry) => ({ ...entry, uuid: uuidOf(entry.suffix), legacy: true })),
+      ...LEGACY_ACCESSORIES.map((entry) => ({ ...entry, name: nameOf(entry.suffix, entry.name), uuid: uuidOf(entry.suffix), legacy: true })),
       ...unused.map((entry) => ({ ...entry, uuid: uuidOf(entry.suffix), legacy: false })),
     ];
     const energy: EnergyBinding = {
       key: serial,
       charger,
       integrator: new EnergyIntegrator({ maxGapMs, initialWh: saved?.chargeWh }),
-      house: houseEnabled ? sensor(HOUSE_NAME, HOUSE_UUID_SUFFIX, 'house') : undefined,
+      house: houseEnabled ? sensor(HOUSE_UUID_SUFFIX, this.#names.house, 'house') : undefined,
       houseIntegrator: new EnergyIntegrator({ maxGapMs, initialWh: saved?.houseWh }),
       smoother: new HouseSmoother(),
       retired,
@@ -439,7 +454,7 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
   }
 
   async #registerEnergy(matter: MatterLike, chargerName: string, energy: EnergyBinding, cachedRetired: Retired[]): Promise<void> {
-    // Replaced accessories: the counter never goes back, and houseWh is kept even when "Maison" is off
+    // Replaced accessories: the counter never goes back, and houseWh is kept even when the house sensor is off
     let read = false;
     for (const entry of cachedRetired) {
       if (entry.total === undefined) {
@@ -455,7 +470,7 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
       const kWh = (integrator.totalWh / 1000).toFixed(3);
       const target = entry.total === 'chargeWh' ? energy.charger : energy.house;
       this.log.info(`${chargerName}: the Matter accessory "${entry.name}" is removed (${entry.reason}); its energy total (${kWh} kWh) `
-        + (target === undefined ? `is kept for "${HOUSE_NAME}" (enableHousePower)` : `carries over to "${target.displayName}"`));
+        + (target === undefined ? 'is kept for the house sensor (enableHousePower)' : `carries over to "${target.displayName}"`));
     }
     if (read) {
       // Written before the old accessories are removed: their cached total is then gone
@@ -510,7 +525,7 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
     const { integrator, houseIntegrator } = energy;
     const now = this.#now();
     integrator.add(now, displayedChargePowerW(state));
-    // "Maison" (enableHousePower): the same reading, no extra request. Off: houseWh is not fed, only kept
+    // House sensor (enableHousePower): the same reading, no extra request. Off: houseWh is not fed, only kept
     let houseW: number | undefined;
     if (energy.house !== undefined) {
       houseW = energy.smoother.next({
@@ -617,7 +632,7 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
 
   /**
    * Removes the Matter accessories of this platform matching no current accessory (charger removed, enableEnergy
-   * off, other "Borne" type, "Maison" off, accessory of an earlier version), after the replaced energy totals
+   * off, other charger type, house sensor off, accessory of an earlier version), after the replaced energy totals
    * have been read.
    */
   #pruneMatter(active: Binding[]): void {

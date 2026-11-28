@@ -1,6 +1,7 @@
 // HomeKit accessory of one charger: two read-only occupancy sensors and, only when enableControl
-// is on, an Outlet "Recharge autorisée" (On = not paused) whose onSet goes through the pause controller.
-// onGet handlers read the poller cache only, never the network.
+// is on, an Outlet "Charging allowed" (On = not paused) whose onSet goes through the pause controller.
+// onGet handlers read the poller cache only, never the network. Service names come from the language
+// option (src/i18n.ts) only for services created now: a cached service keeps its name.
 
 import type { API, CharacteristicValue, PlatformAccessory, Service } from 'homebridge';
 
@@ -9,6 +10,8 @@ import type { HomeKitValues } from './mapping.js';
 import { connectionTag, traced } from '../control/commandTrace.js';
 import type { TraceOptions } from '../control/commandTrace.js';
 import type { OutletDisplay } from '../control/pauseController.js';
+import { NAMES } from '../i18n.js';
+import type { Names } from '../i18n.js';
 import type { RealTimeReading } from '../v2c/types.js';
 
 export const MANUFACTURER = 'V2C';
@@ -16,15 +19,13 @@ export const MODEL = 'Trydan';
 export const PLUGGED_SUBTYPE = 'plugged';
 export const CHARGING_SUBTYPE = 'charging';
 export const CONTROL_SUBTYPE = 'charge-control';
-export const PLUGGED_NAME = 'Véhicule branché';
-export const CHARGING_NAME = 'Recharge en cours';
-export const CONTROL_NAME = 'Recharge autorisée';
 
 type Hap = API['hap'];
 
 /** The pause controller as seen by the accessory. */
 export interface ChargeControl {
-  requestOn(on: boolean, display: OutletDisplay): Promise<void>;
+  /** `name`: name of the Outlet in the Home app, for the logs */
+  requestOn(on: boolean, display: OutletDisplay, name: string): Promise<void>;
 }
 
 export interface ChargerAccessoryOptions {
@@ -38,6 +39,8 @@ export interface ChargerAccessoryOptions {
   control?: ChargeControl;
   /** Debug trace of each HomeKit set of the Outlet (origin 'HomeKit') */
   trace?: TraceOptions;
+  /** Names of the services created now (default: English); cached services keep theirs */
+  names?: Readonly<Names>;
 }
 
 export class ChargerAccessory implements OutletDisplay {
@@ -50,6 +53,8 @@ export class ChargerAccessory implements OutletDisplay {
   readonly #plugged: Service;
   readonly #charging: Service;
   readonly #outlet: Service | undefined;
+  /** Name of the Outlet as created, restored or removed (logs) */
+  readonly outletName: string;
   #values: HomeKitValues | undefined;
   #firmware: string | undefined;
   /** Outlet On derived from the latest applied reading */
@@ -72,20 +77,22 @@ export class ChargerAccessory implements OutletDisplay {
       info.setCharacteristic(C.SerialNumber, options.serial);
     }
 
-    this.#plugged = this.#sensor(PLUGGED_SUBTYPE, PLUGGED_NAME, (values) => values.vehicleConnected);
-    this.#charging = this.#sensor(CHARGING_SUBTYPE, CHARGING_NAME, (values) => values.charging);
+    const names = options.names ?? NAMES.en;
+    this.#plugged = this.#sensor(PLUGGED_SUBTYPE, names.plugged, (values) => values.vehicleConnected);
+    this.#charging = this.#sensor(CHARGING_SUBTYPE, names.charging, (values) => values.charging);
 
     const existingOutlet = this.accessory.getServiceById(S.Outlet, CONTROL_SUBTYPE);
     if (options.control === undefined) {
       this.#outlet = undefined;
+      this.outletName = existingOutlet === undefined ? names.control : this.#nameOf(existingOutlet, names.control);
       this.removedOutlet = existingOutlet !== undefined;
       if (existingOutlet !== undefined) {
         this.accessory.removeService(existingOutlet);
       }
     } else {
       this.removedOutlet = false;
-      this.#outlet = existingOutlet ?? this.accessory.addService(S.Outlet, CONTROL_NAME, CONTROL_SUBTYPE);
-      this.#ensureConfiguredName(this.#outlet, CONTROL_NAME);
+      this.#outlet = existingOutlet ?? this.accessory.addService(S.Outlet, names.control, CONTROL_SUBTYPE);
+      this.outletName = this.#ensureConfiguredName(this.#outlet, names.control);
       this.#setupOutlet(this.#outlet, options.control);
     }
   }
@@ -157,11 +164,11 @@ export class ChargerAccessory implements OutletDisplay {
       })
       .onSet(async (value: CharacteristicValue, _context, connection) => {
         const on = value === true || value === 1;
-        const request = () => control.requestOn(on, this);
+        const request = () => control.requestOn(on, this, this.outletName);
         try {
           await (this.#trace === undefined
             ? request()
-            : traced(this.#trace, `set "${CONTROL_NAME}" ${on ? 'on' : 'off'}`, connectionTag(connection?.sessionID), request));
+            : traced(this.#trace, `set "${this.outletName}" ${on ? 'on' : 'off'}`, connectionTag(connection?.sessionID), request));
         } catch {
           // Refused or failed: logged by the controller; HomeKit shows "No Response"
           throw this.#noResponse();
@@ -194,15 +201,26 @@ export class ChargerAccessory implements OutletDisplay {
 
   /**
    * The Home app names a service added after pairing after the accessory unless it exposes
-   * ConfiguredName. The characteristic is added with the French default only when absent: when it
-   * exists (restored from Homebridge's cache, which serializes characteristic values), its value may
-   * be a name chosen by the user in the Home app and is left untouched.
+   * ConfiguredName. The characteristic is added only when absent: when it exists (restored from
+   * Homebridge's cache, which serializes characteristic values), its value may be a name chosen by the
+   * user in the Home app and is left untouched. When absent, it takes the service's existing Name (a
+   * service restored from the cache keeps its name whatever the language), else the name of the language.
+   * Returns the service's Name.
    */
-  #ensureConfiguredName(service: Service, name: string): void {
+  #ensureConfiguredName(service: Service, name: string): string {
     const { Characteristic: C } = this.#hap;
+    const current = this.#nameOf(service, name);
     if (!service.testCharacteristic(C.ConfiguredName)) {
-      service.addCharacteristic(C.ConfiguredName).updateValue(name);
+      service.addCharacteristic(C.ConfiguredName).updateValue(current);
     }
+    return current;
+  }
+
+  /** The service's Name characteristic, or `fallback` when it has none. */
+  #nameOf(service: Service, fallback: string): string {
+    const { Characteristic: C } = this.#hap;
+    const value = service.testCharacteristic(C.Name) ? service.getCharacteristic(C.Name).value : undefined;
+    return typeof value === 'string' && value.trim() !== '' ? value : fallback;
   }
 
   /** Cached values, or "No Response" when nothing fresh is available. */

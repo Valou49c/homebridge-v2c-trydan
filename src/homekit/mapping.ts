@@ -15,9 +15,9 @@ export type OccupancyValue = typeof OCCUPANCY_NOT_DETECTED | typeof OCCUPANCY_DE
 export type StatusFaultValue = typeof NO_FAULT | typeof GENERAL_FAULT;
 
 export interface HomeKitValues {
-  /** "Véhicule branché" */
+  /** "Vehicle plugged in" */
   vehicleConnected: OccupancyValue;
-  /** "Recharge en cours" */
+  /** "Charging" */
   charging: OccupancyValue;
   /** StatusFault, on both sensors */
   statusFault: StatusFaultValue;
@@ -62,7 +62,7 @@ export function isActivelyCharging(state: ChargingInputs): boolean {
   return state.chargeState === ChargeState.Charging && state.paused !== true && state.chargePowerW >= ACTIVE_CHARGE_MIN_W;
 }
 
-/** "Recharge en cours": detected if and only if isActivelyCharging. */
+/** "Charging": detected if and only if isActivelyCharging. */
 export function chargingValue(state: ChargingInputs): OccupancyValue {
   return isActivelyCharging(state) ? OCCUPANCY_DETECTED : OCCUPANCY_NOT_DETECTED;
 }
@@ -80,12 +80,12 @@ export function toHomeKitValues(state: ChargingInputs, previous: HomeKitValues |
   };
 }
 
-/** Outlet "Recharge autorisée" On: charging allowed = not paused; undefined when `paused` is unknown. */
+/** Outlet "Charging allowed" On: charging allowed = not paused; undefined when `paused` is unknown. */
 export function outletOnValue(paused: boolean | undefined): boolean | undefined {
   return paused === undefined ? undefined : !paused;
 }
 
-/** Outlet InUse: same rule as "Recharge en cours" (isActivelyCharging). */
+/** Outlet InUse: same rule as "Charging" (isActivelyCharging). */
 export function outletInUseValue(state: ChargingInputs): boolean {
   return isActivelyCharging(state);
 }

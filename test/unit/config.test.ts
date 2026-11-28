@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import { DEFAULT_POLL_INTERVAL_S, parseConfig } from '../../src/config.js';
+import { LANGUAGES } from '../../src/i18n.js';
 import { V2cConfigError } from '../../src/v2c/errors.js';
 
 const GARAGE = { name: 'Garage', host: '192.0.2.10' };
@@ -19,7 +20,7 @@ function errorsOf(raw: unknown): string[] {
 describe('parseConfig', () => {
   it('accepts a valid configuration', () => {
     const result = parseConfig({ platform: 'V2CTrydan', name: 'V2C Trydan', chargers: [GARAGE], pollIntervalSeconds: 15 });
-    assert.deepEqual(result, { config: { chargers: [GARAGE_OUT], pollIntervalSeconds: 15 }, errors: [] });
+    assert.deepEqual(result, { config: { chargers: [GARAGE_OUT], pollIntervalSeconds: 15, language: 'en' }, errors: [] });
   });
 
   it('trims names and hosts, and uses 10 s by default', () => {
@@ -27,6 +28,7 @@ describe('parseConfig', () => {
     assert.deepEqual(result.config, {
       chargers: [{ name: 'Garage', host: 'trydan.local', enableControl: false, enableEnergy: false, enableHousePower: false }],
       pollIntervalSeconds: DEFAULT_POLL_INTERVAL_S,
+      language: 'en',
     });
     assert.deepEqual(result.errors, []);
   });
@@ -43,7 +45,7 @@ describe('parseConfig', () => {
     assert.deepEqual(errorsOf({}), ['chargers MISSING']);
     assert.deepEqual(errorsOf({ platform: 'V2CTrydan', name: 'V2C Trydan' }), ['chargers MISSING']);
     assert.deepEqual(errorsOf({ chargers: GARAGE }), ['chargers INVALID_TYPE']);
-    assert.deepEqual(parseConfig({ chargers: [] }), { config: { chargers: [], pollIntervalSeconds: 10 }, errors: [] });
+    assert.deepEqual(parseConfig({ chargers: [] }), { config: { chargers: [], pollIntervalSeconds: 10, language: 'en' }, errors: [] });
   });
 
   it('invalid host values', () => {
@@ -149,6 +151,27 @@ describe('parseConfig', () => {
   });
 });
 
+describe('parseConfig: language', () => {
+  it('en by default; en, fr and es accepted', () => {
+    assert.equal(parseConfig({ chargers: [GARAGE] }).config.language, 'en');
+    for (const language of ['en', 'fr', 'es']) {
+      const result = parseConfig({ chargers: [GARAGE], language });
+      assert.equal(result.config.language, language);
+      assert.deepEqual(result.errors, []);
+    }
+  });
+
+  it('an unknown value or another type: reported, and en', () => {
+    for (const [language, reason] of [['de', 'UNSUPPORTED_VALUE'], ['FR', 'UNSUPPORTED_VALUE'], ['', 'UNSUPPORTED_VALUE'], [1, 'INVALID_TYPE'],
+      [null, 'INVALID_TYPE']] as const) {
+      const result = parseConfig({ chargers: [GARAGE], language });
+      assert.equal(result.config.language, 'en', String(language));
+      assert.deepEqual(errorsOf({ chargers: [GARAGE], language }), [`language ${reason}`]);
+      assert.equal(result.config.chargers.length, 1, 'the chargers are kept');
+    }
+  });
+});
+
 describe('config.schema.json', () => {
   it('declares every charger flag parsed by parseConfig, false by default, in the layout; enableHousePower shown only with enableEnergy', () => {
     const schema = JSON.parse(readFileSync(new URL('../../../config.schema.json', import.meta.url), 'utf8')) as {
@@ -165,5 +188,27 @@ describe('config.schema.json', () => {
       assert.ok(items.includes(`chargers[].${flag}`), flag);
     }
     assert.match(properties.enableHousePower?.condition?.functionBody ?? '', /enableEnergy === true/);
+  });
+
+  it('declares language: a dropdown of exactly the parsed languages, en by default, in the layout', () => {
+    const schema = JSON.parse(readFileSync(new URL('../../../config.schema.json', import.meta.url), 'utf8')) as {
+      schema: { properties: Record<string, { type?: string; default?: unknown; oneOf?: { title: string; enum: string[] }[] }> };
+      layout: (string | { items?: string[] })[];
+    };
+    const language = schema.schema.properties.language;
+    assert.equal(language?.type, 'string');
+    assert.equal(language?.default, 'en');
+    assert.deepEqual(language?.oneOf?.map((option) => option.enum).flat(), [...LANGUAGES]);
+    assert.ok(language?.oneOf?.every((option) => option.title.trim() !== '' && option.enum.length === 1));
+    assert.ok(schema.layout.includes('language'));
+    const parsedKeys = Object.keys(parseConfig({ chargers: [GARAGE] }).config).filter((key) => key !== 'chargers');
+    for (const key of parsedKeys) {
+      assert.ok(key in schema.schema.properties, key);
+    }
+  });
+
+  it('titles and descriptions in English (no French left in the form)', () => {
+    const text = readFileSync(new URL('../../../config.schema.json', import.meta.url), 'utf8');
+    assert.doesNotMatch(text.replace(/"(?:Français)"/g, ''), /[àâçéèêëîïôûùüÿœ«»]/i);
   });
 });

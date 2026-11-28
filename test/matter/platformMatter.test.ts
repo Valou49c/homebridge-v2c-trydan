@@ -58,6 +58,9 @@ interface SetupOptions {
   storagePath?: string;
   versionOk?: boolean;
   charger?: FakeCharger;
+  /** Default 'fr': this suite reproduces the French names of the maintainer's installation and its migrations;
+   * null: no language in the configuration */
+  language?: string | null;
 }
 
 function setup(options: SetupOptions = {}) {
@@ -76,6 +79,7 @@ function setup(options: SetupOptions = {}) {
       enableHousePower: options.enableHousePower ?? false,
     }],
     pollIntervalSeconds: 10,
+    ...(options.language === null ? {} : { language: options.language ?? 'fr' }),
   };
   const platform = new V2CTrydanPlatform(log, config, fake.api, {
     createClient: () => charger, scheduler: clock, now: () => clock.now, storagePath, defer: (callback) => setImmediate(callback),
@@ -163,7 +167,7 @@ describe('Matter not available or not enabled', () => {
       await launch();
       await clock.advance(60_000);
       assert.deepEqual(at('info').filter((line) => line.includes('enableEnergy')), [
-        'enableEnergy is set but Matter is not enabled on this bridge: the energy accessories "Borne" and "Maison" are not created '
+        'enableEnergy is set but Matter is not enabled on this bridge: the Matter energy accessories are not created '
           + '(enable Matter on the child bridge to use them)',
       ]);
       assert.deepEqual(at('warn'), []);
@@ -182,7 +186,7 @@ describe('Matter not available or not enabled', () => {
     await launch();
     await flush();
     assert.ok(at('info').includes('enableEnergy needs Homebridge 2.5.0 or later (Matter API): '
-      + 'the energy accessories "Borne" and "Maison" are not created'));
+      + 'the Matter energy accessories are not created'));
     assert.deepEqual(matter.registered, []);
     assert.deepEqual(at('warn'), []);
   });
@@ -222,8 +226,8 @@ describe('Matter accessories by option (0.4.0)', () => {
       await launch();
       await flush();
       assert.deepEqual(matter.registered.map((accessory) => accessory.UUID), expected);
-      assert.ok(at('info').includes('Energy over Matter enabled for 1 charger(s) ("Borne": outlet with enableControl, sensor otherwise; '
-        + 'sensor "Maison" with enableHousePower)'));
+      assert.ok(at('info').includes('Energy over Matter enabled for 1 charger(s) (charger: outlet with enableControl, sensor otherwise; '
+        + 'house sensor with enableHousePower)'));
       assert.ok(at('info').includes('Garage: Matter accessory "Borne" created'));
       assert.equal(at('info').includes('Garage: Matter accessory "Maison" created'), expected.includes(HOUSE_UUID));
       assert.ok(!at('info').some((line) => line.includes('"Voiture"')), 'no "Voiture" any more');
@@ -646,7 +650,7 @@ describe('Restart and option changes', () => {
     await flush(20);
     assert.deepEqual(unregistered(matter), [HOUSE_UUID]);
     assert.ok(second.at('info').includes('Garage: the Matter accessory "Maison" is removed (enableHousePower is off); '
-      + 'its energy total (0.300 kWh) is kept for "Maison" (enableHousePower)'));
+      + 'its energy total (0.300 kWh) is kept for the house sensor (enableHousePower)'));
     assert.ok(second.at('info').includes('Matter accessory "Maison" removed: enableHousePower is off'));
     await second.clock.advance(600_000);
     second.fake.emit('shutdown');
@@ -828,7 +832,7 @@ describe('Migration from 0.1.1 and 0.2.0 (totals read before removal)', () => {
       } else {
         assert.equal(matter.state.has(HOUSE_UUID), false, 'no "Maison"');
         assert.ok(at('info').includes('Garage: the Matter accessory "Maison" is removed (replaced in 0.3.0); its energy total (3.000 kWh) '
-          + 'is kept for "Maison" (enableHousePower)'));
+          + 'is kept for the house sensor (enableHousePower)'));
       }
       fake.emit('shutdown');
       assert.equal(readSaved(storagePath).chargers[SERIAL]?.houseWh, 3000, 'kept');
@@ -873,7 +877,7 @@ describe('Migration from 0.3.0 (sensor "Borne", outlet "Voiture" without measure
     assert.equal(energyMwh(matter, HOUSE_UUID), 2_500_000);
     assert.ok(at('info').includes('Garage: the Matter accessory "Borne" is removed (replaced by the outlet "Borne", enableControl is on); '
       + 'its energy total (1.500 kWh) carries over to "Borne"'));
-    assert.ok(at('info').includes('Matter accessory "Voiture" removed: replaced by the outlet "Borne" in 0.4.0 '
+    assert.ok(at('info').includes('Matter accessory "Voiture" removed: replaced by the measuring charger outlet in 0.4.0 '
       + '(see the README, "Migration from 0.1, 0.2 or 0.3")'));
     assert.equal(readSaved(storagePath).chargers[SERIAL]?.chargeWh, 1500, 'written at once');
     assert.deepEqual(at('warn'), []);
@@ -925,5 +929,62 @@ describe('Matter and energy code never touches the network', () => {
     for (const forbidden of ['pauseController', 'requestOn', 'handlers']) {
       assert.ok(!text.includes(forbidden), `energySensor.ts contains ${forbidden}`);
     }
+  });
+});
+
+describe('Names by language: created accessories only, UUIDs unchanged', () => {
+  for (const [language, charger, house] of [[null, 'Charger', 'House'], ['en', 'Charger', 'House'], ['es', 'Cargador', 'Casa'],
+    ['fr', 'Borne', 'Maison']] as const) {
+    it(`language ${language ?? '(absent)'}: "${charger}" and "${house}" created, same UUIDs, commands logged with the name`, async () => {
+      const { at, launch, matter } = setup({ enableControl: true, enableHousePower: true, language });
+      assert.ok(matter);
+      await launch();
+      await flush();
+      assert.deepEqual(matter.registered.map((accessory) => [accessory.UUID, accessory.displayName]), [[OUTLET_UUID, charger], [HOUSE_UUID, house]]);
+      assert.ok(at('info').includes(`Garage: Matter accessory "${charger}" created`));
+      await matter.invoke(OUTLET_UUID, 'off');
+      await flush();
+      assert.ok(at('debug').some((line) => line.startsWith(`Garage: Matter set "${charger}" off received at `)), 'trace');
+      assert.ok(at('debug').some((line) => line.startsWith(`Garage: Matter set "${charger}" to off`)), 'controller');
+    });
+  }
+
+  it('the sensors without enableControl: UUIDs independent of the language too', async () => {
+    const seen: string[][] = [];
+    for (const language of ['en', 'fr', 'es']) {
+      const { launch, matter } = setup({ enableHousePower: true, language });
+      assert.ok(matter);
+      await launch();
+      await flush();
+      seen.push(matter.registered.map((accessory) => accessory.UUID));
+    }
+    assert.deepEqual(seen, [[SENSOR_UUID, HOUSE_UUID], [SENSOR_UUID, HOUSE_UUID], [SENSOR_UUID, HOUSE_UUID]]);
+  });
+
+  it('accessories created in French keep their names when the language changes (restored from cache), the new one takes it', async () => {
+    const first = setup({ enableControl: true, enableHousePower: true, language: 'fr' });
+    assert.ok(first.matter);
+    await first.launch();
+    await flush();
+    // Restart in English, then in Spanish: the cached "Borne" and "Maison" are registered again under their names
+    let matter = first.matter;
+    for (const language of ['en', 'es']) {
+      const next = restart(matter, first.storagePath, [OUTLET_UUID, HOUSE_UUID], { enableControl: true, enableHousePower: true, language });
+      await next.launch();
+      await flush();
+      const registered = matter.registered.slice(-2).map((accessory) => [accessory.UUID, accessory.displayName]);
+      assert.deepEqual(registered, [[OUTLET_UUID, 'Borne'], [HOUSE_UUID, 'Maison']], language);
+      assert.ok(next.at('info').includes('Garage: Matter accessory "Borne" restored from cache'), language);
+      assert.deepEqual(matter.unregistered, []);
+      matter = next.matter ?? matter;
+    }
+    // enableControl turned off in English: the new sensor is "Charger", the cached outlet "Borne" is named as it is
+    const off = restart(matter, first.storagePath, [OUTLET_UUID, HOUSE_UUID], { enableHousePower: true, language: 'en' });
+    await off.launch();
+    await flush();
+    assert.deepEqual(matter.accessory(SENSOR_UUID).displayName, 'Charger');
+    assert.equal(matter.accessory(HOUSE_UUID).displayName, 'Maison');
+    assert.ok(off.at('info').some((line) => line.startsWith('Garage: the Matter accessory "Borne" is removed (replaced by the sensor "Charger", '
+      + 'enableControl is off)')));
   });
 });

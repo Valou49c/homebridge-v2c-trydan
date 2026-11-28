@@ -22,7 +22,7 @@ export interface CommandSource {
   control: string;
 }
 
-export const HOMEKIT_SOURCE: CommandSource = Object.freeze({ origin: 'HomeKit', control: 'Recharge autorisée' });
+export const HOMEKIT_SOURCE: CommandSource = Object.freeze({ origin: 'HomeKit', control: 'Charging allowed' });
 /** A command not confirmed (or whose write failed) may still be applied late by the charger: window to recognize it */
 export const LATE_APPLICATION_WINDOW_MS = 60_000;
 

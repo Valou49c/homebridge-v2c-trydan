@@ -38,12 +38,14 @@ function cached(name: string, id: string, context: Record<string, unknown>): Fak
   return accessory;
 }
 
-function setup(chargers: { name: string; host: string }[], scripts: Record<string, Step[]>, cache: FakePlatformAccessory[] = []) {
+function setup(chargers: { name: string; host: string }[], scripts: Record<string, Step[]>, cache: FakePlatformAccessory[] = [], language?: string) {
   const fake = createApi();
   const { log, entries, at } = createLog();
   const clock = new FakeClock();
   const clients = new Map<string, ScriptedClient>();
-  const config: PlatformConfig = { platform: PLATFORM_NAME, name: 'V2C Trydan', chargers, pollIntervalSeconds: 10 };
+  const config: PlatformConfig = {
+    platform: PLATFORM_NAME, name: 'V2C Trydan', chargers, pollIntervalSeconds: 10, ...(language === undefined ? {} : { language }),
+  };
   const platform = new V2CTrydanPlatform(log, config, fake.api, {
     createClient: (host) => {
       const client = new ScriptedClient(scripts[host] ?? [OFFLINE]);
@@ -89,6 +91,21 @@ describe('V2CTrydanPlatform discovery', () => {
     assert.equal(accessory.getService(S.AccessoryInformation)?.getCharacteristic(C.SerialNumber).value, serialFromDeviceId('DEVICE_1'));
     assert.ok(accessory.getServiceById(S.OccupancySensor, PLUGGED_SUBTYPE));
     assert.ok(at('info').includes('Garage: accessory created'));
+  });
+
+  it('language: same accessory UUID and name in every language, services named in it; an unknown value -> one warning, en', async () => {
+    for (const [language, plugged] of [[undefined, 'Vehicle plugged in'], ['en', 'Vehicle plugged in'], ['fr', 'Véhicule branché'],
+      ['es', 'Vehículo conectado'], ['de', 'Vehicle plugged in']] as const) {
+      const { fake, at, launch } = setup([GARAGE], { '192.0.2.10': [readingFor('DEVICE_1')] }, [], language);
+      await launch();
+      const accessory = fake.registered[0];
+      assert.ok(accessory);
+      assert.equal(accessory.UUID, uuidOf('DEVICE_1'), String(language));
+      assert.equal(accessory.displayName, 'Garage');
+      assert.equal(accessory.getServiceById(S.OccupancySensor, PLUGGED_SUBTYPE)?.getCharacteristic(C.Name).value, plugged);
+      assert.deepEqual(at('warn'), language === 'de'
+        ? ['Invalid configuration: language (UNSUPPORTED_VALUE): this setting is ignored or corrected.'] : []);
+    }
   });
 
   it('restores an accessory from the cache (same UUID), without registering a new one', async () => {

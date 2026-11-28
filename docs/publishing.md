@@ -1,12 +1,13 @@
 # Publishing
 
-How a version goes to npm. Every step is done by the maintainer; nothing publishes on its own (`"private": true`
-until the first publication, release workflow disabled until configured).
+How a version goes to npm. Every step is done by the maintainer; nothing publishes on its own: the first publication
+is manual, and the release workflow is disabled until it is configured (section 3) and asks for an approval.
 
 ## 1. Release commit
 
 1. Update `CHANGELOG.md` (move "Unreleased" under the new version and date) and the status note of the README.
-2. Set `"version"` in `package.json` (and, for the first publication only, remove `"private": true`).
+2. Set `"version"` in `package.json` and `package-lock.json` (`npm version <version> --no-git-tag-version`). Since
+   0.5.0 `package.json` has no `"private"`; never add it back (the release workflow refuses a private package).
 3. `npm ci`, `npm run check`, then `npm run check:pack`.
 4. Commit, then tag: `git tag v<version>` (the tag must equal `package.json` `version`).
 

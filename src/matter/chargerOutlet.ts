@@ -1,5 +1,6 @@
-// Matter outlet "Borne" (ADR 0003, 0.4.0): an OnOffOutlet WITH power and energy measurement, created with
-// enableEnergy and enableControl (without enableControl, "Borne" is the sensor of src/matter/energySensor.ts).
+// Matter outlet of the charger ("Charger", "Borne" or "Cargador", ADR 0003, 0.4.0): an OnOffOutlet WITH power and
+// energy measurement, created with enableEnergy and enableControl (without enableControl, the charger accessory is
+// the sensor of src/matter/energySensor.ts).
 // It is the only measuring accessory of the charge: the "Power" summary of the room counts it once.
 // - Power: 0 W while paused, otherwise the raw ChargePower (L1 voltage and current); null when offline or stale.
 //   Energy: chargeWh, pushed at most every 60 s.
@@ -19,7 +20,7 @@ import { BridgedAccessory, withoutStack } from './bridgedAccessory.js';
 import type { AccessoryLogger, MatterLike } from './bridgedAccessory.js';
 
 /**
- * New in 0.4.0: neither the measuring outlet "Voiture" of 0.1/0.2 (removed by 0.3.0) nor the sensor "Borne"
+ * New in 0.4.0: neither the measuring outlet "Voiture" of 0.1/0.2 (removed by 0.3.0) nor the charger sensor
  * (another device type) is reused (src/matter/legacy.ts).
  */
 export const CHARGER_OUTLET_UUID_SUFFIX = ':energy-charger-outlet';
@@ -34,7 +35,7 @@ export interface OutletControl {
 export interface ChargerOutletOptions {
   matter: MatterLike;
   uuid: string;
-  /** CHARGER_NAME */
+  /** Name of the language, or the cached accessory's name */
   displayName: string;
   /** Hashed serial (never the charger ID) */
   serial: string;

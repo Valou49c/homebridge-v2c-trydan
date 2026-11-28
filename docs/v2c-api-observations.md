@@ -82,6 +82,10 @@ the same 35 fields.
   equal to `ChargePower` (house 0 W) in the plugin and in the V2C app, while the house drew a few hundred watts just
   before; the charger or its clamp may under-estimate the house by about 300 W during a charge. Upstream of the
   plugin.
+- **Solar and home battery: not observed.** The tested installation has no photovoltaic production and no battery
+  (`FVPower` and `BatteryPower` at 0). With solar production, the sign of `GridPower` while exporting and whether
+  `HousePower` is then the consumption or the grid flow are unknown: the house value of the plugin (`HousePower −
+  ChargePower`) may be wrong (hypothesis). `FVPower` and `BatteryPower` are not exposed by the plugin.
 
 ## Writes
 
@@ -143,3 +147,6 @@ ignored.
 4. Effect of a `Paused` write on the schedule with a vehicle connected.
 5. Persistence of `Paused` and `Timer` after a charger restart.
 6. The house under-estimate during a charge: charger, clamp, or measurement timing?
+7. With solar production (and a home battery): sign of `GridPower` when exporting, meaning of `HousePower`, and the
+   right house formula. A `RealTimeData` reading taken while the sun produces (with `ID`, `SSID` and `IP` removed)
+   and the values of the V2C app at the same moment would answer it.

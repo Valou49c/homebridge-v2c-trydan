@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ChargerPoller, MAX_BACKOFF_MS, backoffDelay, realScheduler } from '../../src/polling/poller.js';
+import { ChargerPoller, LONG_OUTAGE_MS, MAX_BACKOFF_MS, backoffDelay, realScheduler } from '../../src/polling/poller.js';
 import type { PollerLogger } from '../../src/polling/poller.js';
 import { NetworkError, TimeoutError } from '../../src/v2c/errors.js';
 import { parseRealTimeData } from '../../src/v2c/parseRealTimeData.js';
@@ -277,3 +277,48 @@ describe('ChargerPoller pause/resume log', () => {
     poller.stop();
   });
 });
+
+describe('ChargerPoller: long outage warning', () => {
+  const LONG = 'Garage: no answer for 30 min at the configured address; check that the charger is powered and that its address '
+    + 'has not changed (reserve it in your router)';
+  const longLines = (lines: string[]) => lines.filter((line) => line.includes('no answer for'));
+  const failures = (count: number) => Array.from({ length: count }, () => OFFLINE);
+
+  it('nothing under 30 min; one line at the first failure after 30 min, then none even after 2 h; never the address', async () => {
+    const { clock, poller, at } = setup([WAITING, ...failures(40), WAITING]);
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(LONG_OUTAGE_MS - 60_000);
+    assert.deepEqual(longLines(at('warn')), [], 'under 30 min');
+    await clock.advance(5 * 60_000 + 60_000);
+    assert.deepEqual(longLines(at('warn')), [LONG], 'first failure after 30 min (backoff up to 5 min)');
+    await clock.advance(90 * 60_000);
+    assert.deepEqual(longLines(at('warn')), [LONG], 'one line per outage');
+    assert.ok(!at('warn').some((line) => line.includes('192.0.2')), 'no address');
+    assert.equal(LONG_OUTAGE_MS, 30 * 60_000);
+    poller.stop();
+  });
+
+  it('a new outage after a return gives a new line; a short outage gives none', async () => {
+    const { clock, poller, at } = setup([WAITING, ...failures(15), WAITING, OFFLINE, WAITING, ...failures(15), WAITING]);
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(60 * 60_000);
+    assert.deepEqual(longLines(at('warn')), [LONG]);
+    await clock.advance(5 * 60 * 60_000);
+    assert.deepEqual(longLines(at('warn')), [LONG, LONG], 'second long outage: a second line; the short one in between: none');
+    assert.equal(at('info').filter((line) => line === 'Garage: charger back online').length, 3);
+    poller.stop();
+  });
+
+  it('unreachable since startup: the line comes after 30 min too', async () => {
+    const { clock, poller, at } = setup(failures(30));
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(LONG_OUTAGE_MS + 5 * 60_000);
+    assert.deepEqual(longLines(at('warn')), [LONG]);
+    assert.ok(at('info')[0]?.startsWith('Garage: charger not reachable yet'));
+    poller.stop();
+  });
+});
+

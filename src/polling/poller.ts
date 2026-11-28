@@ -6,6 +6,8 @@ import type { ChargeState, RealTimeReading } from '../v2c/types.js';
 
 export const STALE_AFTER_INTERVALS = 3;
 export const MAX_BACKOFF_MS = 5 * 60 * 1000;
+/** No answer for this long: one warning per outage (powered off, or a new address after a power cut) */
+export const LONG_OUTAGE_MS = 30 * 60 * 1000;
 
 export interface Scheduler {
   setTimeout(callback: () => void, delayMs: number): unknown;
@@ -70,6 +72,9 @@ export class ChargerPoller {
   #readingAt: number | undefined;
   #online: boolean | undefined;
   #failures = 0;
+  /** Start of the current outage (first failed request), undefined while the charger answers */
+  #outageSince: number | undefined;
+  #outageWarned = false;
   #chargeState: ChargeState | undefined;
   /** Last known Paused value (undefined readings do not change it) */
   #paused: boolean | undefined;
@@ -128,7 +133,13 @@ export class ChargerPoller {
   /** Injects a reading obtained elsewhere (write confirmation) into the cache, as a poll would. */
   accept(reading: RealTimeReading): void {
     this.#online = true;
+    this.#endOutage();
     this.#apply(reading, 'confirmation');
+  }
+
+  #endOutage(): void {
+    this.#outageSince = undefined;
+    this.#outageWarned = false;
   }
 
   /** True when a successful reading exists and is at most 3 intervals old. */
@@ -170,6 +181,13 @@ export class ChargerPoller {
         log.info(`${name}: charger not reachable yet (${reason}), retrying`);
       }
       this.#online = false;
+      this.#outageSince ??= started;
+      if (!this.#outageWarned && this.#now() - this.#outageSince >= LONG_OUTAGE_MS) {
+        // Never the address (logs rule): it is in the configuration
+        this.#outageWarned = true;
+        log.warn(`${name}: no answer for ${LONG_OUTAGE_MS / 60_000} min at the configured address; check that the charger is powered `
+          + 'and that its address has not changed (reserve it in your router)');
+      }
       log.debug(`${name} (${host}): read failed (${reason}), next attempt in ${Math.round(delay / 1000)} s`);
       try {
         this.#options.onFailure?.();
@@ -184,6 +202,7 @@ export class ChargerPoller {
     }
 
     this.#failures = 0;
+    this.#endOutage();
     if (this.#online === false) {
       log.info(`${name}: charger back online`);
     } else if (this.#online === undefined) {

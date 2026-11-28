@@ -3,16 +3,44 @@
   "pluginType": "platform",
   "singular": true,
   "strictValidation": false,
-  "headerDisplay": "Reads the V2C Trydan charger over the local network (no cloud, no account, no API key). Read-only unless you allow pause and resume for a charger (\"Autorise HomeKit à mettre en pause et reprendre la charge\"); pausing and resuming is then the only change it can make. See the README for the HomeKit and Matter accessories.",
+  "headerDisplay": "Reads the V2C Trydan charger over the local network (no cloud, no account, no API key). Read-only unless you allow pause and resume for a charger; pausing and resuming is then the only change it can make. See the README for the HomeKit and Matter accessories.",
   "schema": {
     "type": "object",
-    "required": ["name"],
+    "required": [
+      "name"
+    ],
     "additionalProperties": false,
     "properties": {
       "name": {
         "title": "Name",
         "type": "string",
         "default": "V2C Trydan"
+      },
+      "language": {
+        "title": "Language of the accessory names",
+        "type": "string",
+        "default": "en",
+        "oneOf": [
+          {
+            "title": "English",
+            "enum": [
+              "en"
+            ]
+          },
+          {
+            "title": "Français",
+            "enum": [
+              "fr"
+            ]
+          },
+          {
+            "title": "Español",
+            "enum": [
+              "es"
+            ]
+          }
+        ],
+        "description": "Names of the accessories and services the plugin creates from now on (logs stay in English). Accessories and services that already exist keep their names."
       },
       "chargers": {
         "title": "Chargers",
@@ -26,7 +54,7 @@
               "type": "string",
               "required": true,
               "placeholder": "Garage charger",
-              "description": "Name used in Homebridge logs and as the accessory name."
+              "description": "Name used in the Homebridge logs and as the name of the HomeKit accessory."
             },
             "host": {
               "title": "IP address or host name",
@@ -37,25 +65,25 @@
               "description": "Local IPv4 address (or host name) of the charger, without http:// or port. Reserve this address in your router's DHCP settings so that it never changes."
             },
             "enableControl": {
-              "title": "Autorise HomeKit à mettre en pause et reprendre la charge",
+              "title": "Allow pausing and resuming the charge from the Home app",
               "type": "boolean",
               "default": false,
-              "description": "Désactivé par défaut : le plugin reste en lecture seule. Activé : ajoute une prise « Recharge autorisée » qui met en pause (éteinte) ou reprend (allumée) la charge. Chaque commande est vérifiée en relisant la borne ; aucun autre réglage n'est jamais modifié."
+              "description": "Off by default: the plugin is strictly read-only. On: adds an outlet (\"Charging allowed\") that pauses (off) or resumes (on) the charge. Each command is confirmed by reading the charger back; no other setting is ever changed."
             },
             "enableEnergy": {
-              "title": "Affiche la puissance et l'énergie de la recharge dans l'app Maison (nécessite Matter sur le bridge)",
+              "title": "Show the charging power and energy in the Home app (needs Matter on the bridge)",
               "type": "boolean",
               "default": false,
-              "description": "Désactivé par défaut. Activé, et si Matter est activé sur le bridge (ou le child bridge) : ajoute l'accessoire Matter « Borne », avec la puissance de charge (watts sur la tuile) et l'énergie cumulée. Si la pause et la reprise sont autorisées ci-dessus, « Borne » est une prise qui met aussi en pause (éteinte) ou reprend (allumée) la charge ; sinon c'est un capteur sans commande (tuile « Non géré »). Sans Matter, cette option n'a aucun effet."
+              "description": "Off by default. On, and with Matter enabled on the bridge or child bridge: adds the Matter accessory \"Charger\" with the charging power (watts on the tile) and the cumulative energy. With pause and resume allowed above, it is an outlet that also pauses (off) or resumes (on) the charge; otherwise a sensor without any command. Without Matter, this option has no effect."
             },
             "enableHousePower": {
-              "title": "Ajoute un capteur « Maison » : consommation de la maison sans la voiture (nécessite la pince V2C)",
+              "title": "Add a \"House\" sensor: house consumption without the car (needs the V2C clamp meter)",
               "type": "boolean",
               "default": false,
               "condition": {
                 "functionBody": "return model.chargers && model.chargers[arrayIndices] && model.chargers[arrayIndices].enableEnergy === true;"
               },
-              "description": "Désactivé par défaut ; sans effet si l'option précédente est désactivée. Nécessite la pince ampèremétrique V2C (sans elle, la valeur n'a pas de sens). Ajoute le capteur Matter « Maison » (réseau − recharge), affiché en tuile « Non géré » dans l'app Maison (les watts sont dans sa fiche) et compté dans le résumé « Alimentation ». Pendant une charge, la borne peut sous-estimer la maison d'environ 300 W. Désactivé, l'énergie déjà comptée est conservée."
+              "description": "Off by default; no effect when the option above is off. Needs the V2C current clamp (without it the value is meaningless). Adds the Matter sensor \"House\" (grid minus charge), counted in the Home app's Power summary. During a charge the charger may under-estimate the house by about 300 W. Turned off, the energy already counted is kept."
             }
           }
         }
@@ -72,6 +100,7 @@
   },
   "layout": [
     "name",
+    "language",
     {
       "key": "chargers",
       "type": "array",

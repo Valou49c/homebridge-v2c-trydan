@@ -4,12 +4,21 @@ All notable changes to this plugin are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0.0, a minor version may contain breaking
-changes; they are marked **Breaking**. None of these versions was published on npm.
+changes; they are marked **Breaking**. 0.5.0 is the first version published on npm; the earlier ones were not
+published.
 
-## Unreleased
+## 0.5.0 - 2026-11-28
 
 ### Added
 
+- Option `language` (platform, `en` by default, `fr`, `es`): names of the accessories and services the plugin
+  creates. An unknown value gives `en` with a warning. Existing accessories and services keep their names, and UUIDs
+  do not depend on names.
+- A warning when a charger has not answered for 30 min (one per outage): check that it is powered and that its
+  address has not changed (reserve it in your router). Observed after a power cut: the charger got another address.
+- README: reserving the charger's address is an installation step; troubleshooting of a Matter bridge that does not
+  start after a power cut (`Storage is locked by another process`, not the plugin); limitation: not tested with a
+  solar installation or a home battery, `FVPower` and `BatteryPower` not exposed.
 - CI: package content check, tests with the HAP-NodeJS of Homebridge 1.8.5 and 1.11.4, release workflow with npm
   trusted publishing (disabled until configured), Dependabot.
 - README for publication (requirements, every option, network behaviour, limitations, troubleshooting) and
@@ -17,6 +26,10 @@ changes; they are marked **Breaking**. None of these versions was published on n
 
 ### Changed
 
+- **Accessory names in English by default** ("Vehicle plugged in", "Charging", "Charging allowed", "Charger",
+  "House"); up to 0.4.0 they were French. Accessories created by earlier versions keep their French names; set
+  `"language": "fr"` to name the new ones in French too.
+- Settings form in English (titles and descriptions).
 - Requires Homebridge 1.8.5 or later in the 1.x line (`engines.homebridge` `^1.8.5 || ^2.0.0`): Homebridge 1.8.0 to
   1.8.4 do not support Node.js 22, which the plugin requires.
 - Package description, keywords and the settings form header no longer say "in development".
