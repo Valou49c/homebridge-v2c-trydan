@@ -59,6 +59,14 @@ car, and the cumulative charging energy for the Energy view.
     otherwise take the new one), so a change of language renames nothing in the Home app; UUIDs never depend on a
     name. Versions up to 0.4.0 used the French names "Borne" and "Maison".
 
+11. **Clamp meter error** (0.6.0): while `SlaveError` is not `0` the value of `HousePower` is unknown (never
+    observed), so "House" publishes no power (`null`) and is unreachable ("No Response"), and the house energy is not
+    integrated; back to `0`, it resumes with a new reference. An error at the first reading registers "House" without
+    a value and makes it unreachable before any value is published. `null` means unknown in Matter (documented);
+    "No Response" for an unreachable accessory is observed; how the Home app shows `null` while reachable was never
+    observed (hypothesis: misleading), hence both. "Charger" is not affected; without `SlaveError` (older firmware),
+    nothing changes.
+
 ## Alternatives considered
 
 - **Deltas of `ChargeEnergy`**: rejected for now (unknown reset and resolution); kept as a comparison in the logs.

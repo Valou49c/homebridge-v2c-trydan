@@ -21,7 +21,12 @@ export interface HomeKitValues {
   charging: OccupancyValue;
   /** StatusFault, on both sensors */
   statusFault: StatusFaultValue;
+  /** "Charging scheduled" (showSchedule): the charger's schedule (Timer) is enabled */
+  scheduled: OccupancyValue;
 }
+
+/** The fields of the charger state that the HomeKit sensors use. */
+export type SensorInputs = ChargingInputs & Partial<Pick<ChargerState, 'disabled' | 'timerEnabled'>>;
 
 /**
  * Vehicle connected: detected for Connected, Charging and VentilationRequired, not detected for Waiting.
@@ -67,16 +72,30 @@ export function chargingValue(state: ChargingInputs): OccupancyValue {
   return isActivelyCharging(state) ? OCCUPANCY_DETECTED : OCCUPANCY_NOT_DETECTED;
 }
 
-/** GENERAL_FAULT for Fault and Error, NO_FAULT otherwise. */
-export function statusFaultValue(state: ChargeState): StatusFaultValue {
-  return state === ChargeState.Fault || state === ChargeState.Error ? GENERAL_FAULT : NO_FAULT;
+/**
+ * GENERAL_FAULT for Fault (4), Error (5) and VentilationRequired (6), and while the charger is disabled (`Locked` 1;
+ * to be revisited if `Locked` ever becomes a command: a charger locked on purpose should not show a fault).
+ * NO_FAULT otherwise; `disabled` undefined (absent or unexpected value) is no fault.
+ */
+export function statusFaultValue(state: ChargeState, disabled?: boolean): StatusFaultValue {
+  const fault = state === ChargeState.Fault || state === ChargeState.Error || state === ChargeState.VentilationRequired;
+  return fault || disabled === true ? GENERAL_FAULT : NO_FAULT;
 }
 
-export function toHomeKitValues(state: ChargingInputs, previous: HomeKitValues | undefined): HomeKitValues {
+/** "Charging scheduled": detected while Timer is 1; an unexpected value keeps the last known value (not detected if none). */
+export function scheduledValue(timerEnabled: boolean | undefined, previous: OccupancyValue | undefined): OccupancyValue {
+  if (timerEnabled === undefined) {
+    return previous ?? OCCUPANCY_NOT_DETECTED;
+  }
+  return timerEnabled ? OCCUPANCY_DETECTED : OCCUPANCY_NOT_DETECTED;
+}
+
+export function toHomeKitValues(state: SensorInputs, previous: HomeKitValues | undefined): HomeKitValues {
   return {
     vehicleConnected: vehicleConnectedValue(state.chargeState, previous?.vehicleConnected),
     charging: chargingValue(state),
-    statusFault: statusFaultValue(state.chargeState),
+    statusFault: statusFaultValue(state.chargeState, state.disabled),
+    scheduled: scheduledValue(state.timerEnabled, previous?.scheduled),
   };
 }
 

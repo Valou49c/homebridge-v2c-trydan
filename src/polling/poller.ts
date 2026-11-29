@@ -1,6 +1,8 @@
 // One poller per charger: one request at a time, cache of the last successful reading,
 // backoff after errors, transition-only logging. Never throws and leaves no promise unhandled.
 
+import { AlertTracker, chargeStateFault } from '../v2c/alerts.js';
+import type { AlertOptions } from '../v2c/alerts.js';
 import { describeError } from '../v2c/errors.js';
 import type { ChargeState, RealTimeReading } from '../v2c/types.js';
 
@@ -50,6 +52,8 @@ export interface PollerOptions {
   onFailure?: () => void;
   /** True (once) when a transition to `paused` is a HomeKit command that ended unconfirmed and was applied late */
   lateCommandApplied?: (paused: boolean) => boolean;
+  /** Which options the alert lines depend on (src/v2c/alerts.ts); default: none of them */
+  alerts?: AlertOptions;
 }
 
 /** Where a pause/resume transition was observed. */
@@ -81,11 +85,13 @@ export class ChargerPoller {
   /** Readings whose request started before this time are discarded (a write happened since) */
   #discardBefore = Number.NEGATIVE_INFINITY;
   readonly #warnedFields = new Set<string>();
+  readonly #alerts: AlertTracker;
 
   constructor(options: PollerOptions) {
     this.#options = options;
     this.#scheduler = options.scheduler ?? realScheduler;
     this.#now = options.now ?? (() => Date.now());
+    this.#alerts = new AlertTracker(options.alerts ?? { clampUsed: false, control: false, scheduleShown: false });
   }
 
   /** Starts polling: first read immediately. */
@@ -234,11 +240,18 @@ export class ChargerPoller {
   #apply(reading: RealTimeReading, origin: ReadingOrigin): void {
     const { name, log } = this.#options;
     this.#reading = reading;
-    this.#readingAt = this.#now();
+    const at = this.#now();
+    this.#readingAt = at;
 
     const state = reading.state.chargeState;
     if (state !== this.#chargeState) {
-      log.info(`${name}: charge state ${this.#chargeState === undefined ? '' : `${this.#chargeState} -> `}${state}`);
+      const line = `${name}: charge state ${this.#chargeState === undefined ? '' : `${this.#chargeState} -> `}${state}`;
+      const fault = chargeStateFault(state);
+      if (fault === undefined) {
+        log.info(line);
+      } else {
+        log.warn(`${line} (${fault})`);
+      }
       this.#chargeState = state;
     }
     // Pause/resume transitions only: no line for the first reading nor for an unexpected value
@@ -248,6 +261,9 @@ export class ChargerPoller {
         log.info(`${name}: charge ${paused ? 'paused' : 'resumed'} (${this.#originLabel(origin, paused)})`);
       }
       this.#paused = paused;
+    }
+    for (const alert of this.#alerts.next(reading.state, at)) {
+      log[alert.level](`${name}: ${alert.message}`);
     }
     for (const warning of reading.warnings) {
       if (!this.#warnedFields.has(warning.field)) {

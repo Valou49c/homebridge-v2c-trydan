@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { CHARGING_SUBTYPE, CONTROL_SUBTYPE, ChargerAccessory, PLUGGED_SUBTYPE } from '../../src/homekit/chargerAccessory.js';
+import { CHARGING_SUBTYPE, CONTROL_SUBTYPE, ChargerAccessory, PLUGGED_SUBTYPE, SCHEDULE_SUBTYPE } from '../../src/homekit/chargerAccessory.js';
 import { NAMES as LANGUAGE_NAMES } from '../../src/i18n.js';
 import type { Names } from '../../src/i18n.js';
 import { parseRealTimeData } from '../../src/v2c/parseRealTimeData.js';
@@ -121,6 +121,103 @@ describe('ChargerAccessory (real HAP services)', () => {
     assert.equal(await readCharacteristic(charging, C.OccupancyDetected), 0);
     assert.equal(await readCharacteristic(plugged, C.StatusFault), 1);
     assert.equal(await readCharacteristic(charging, C.StatusFault), 1);
+  });
+});
+
+describe('ChargerAccessory: disabled charger and ventilation required', () => {
+  it('Locked 1: StatusFault on both sensors while disabled, cleared when enabled again', async () => {
+    const { handler, plugged, charging } = setup();
+    const disabled = reading(LOCAL_RESPONSES.realtimeConnected);
+    disabled.state.disabled = true;
+    handler.update(disabled);
+    assert.equal(await readCharacteristic(plugged, C.StatusFault), 1);
+    assert.equal(await readCharacteristic(charging, C.StatusFault), 1);
+    assert.equal(await readCharacteristic(plugged, C.OccupancyDetected), 1, 'still plugged in');
+    handler.update(reading(LOCAL_RESPONSES.realtimeConnected));
+    assert.equal(await readCharacteristic(plugged, C.StatusFault), 0);
+    assert.equal(await readCharacteristic(charging, C.StatusFault), 0);
+  });
+
+  it('ChargeState 6 (ventilation required): StatusFault on both sensors, "Vehicle plugged in" still detected', async () => {
+    const { handler, plugged, charging } = setup();
+    const ventilation = parseRealTimeData({ ...JSON.parse(fixtureBody(LOCAL_RESPONSES.realtimeConnected)) as object, ChargeState: 6 });
+    handler.update(ventilation);
+    assert.equal(await readCharacteristic(plugged, C.OccupancyDetected), 1);
+    assert.equal(await readCharacteristic(charging, C.OccupancyDetected), 0);
+    assert.equal(await readCharacteristic(plugged, C.StatusFault), 1);
+    assert.equal(await readCharacteristic(charging, C.StatusFault), 1);
+  });
+});
+
+describe('ChargerAccessory "Charging scheduled" (showSchedule)', () => {
+  function build(accessory: FakePlatformAccessory, showSchedule: boolean, names?: Readonly<Names>) {
+    return new ChargerAccessory({ hap: hap as never, accessory: asPlatformAccessory(accessory), serial: 'SERIAL_1', isFresh: () => true, showSchedule, names });
+  }
+
+  function withTimer(timer: unknown): RealTimeReading {
+    return parseRealTimeData({ ...JSON.parse(fixtureBody(LOCAL_RESPONSES.realtimeDisconnected)) as object, Timer: timer });
+  }
+
+  it('absent by default; with showSchedule a read-only occupancy sensor that follows Timer, without StatusFault', async () => {
+    const off = new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
+    assert.equal(build(off, false).hasSchedule, false);
+    assert.equal(off.getServiceById(S.OccupancySensor, SCHEDULE_SUBTYPE), undefined);
+
+    const accessory = new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
+    const handler = build(accessory, true);
+    const schedule = accessory.getServiceById(S.OccupancySensor, SCHEDULE_SUBTYPE);
+    assert.ok(schedule && handler.hasSchedule);
+    assert.equal(schedule.displayName, 'Charging scheduled');
+    assert.equal(schedule.testCharacteristic(C.StatusFault), false);
+    for (const characteristic of schedule.characteristics) {
+      assert.ok(!characteristic.props.perms.includes(hap.Perms.PAIRED_WRITE) || characteristic.UUID === C.Name.UUID
+        || characteristic.UUID === C.ConfiguredName.UUID, `${characteristic.displayName} is writable`);
+    }
+    await assertNoResponse(readCharacteristic(schedule, C.OccupancyDetected));
+    const changes: unknown[] = [];
+    schedule.getCharacteristic(C.OccupancyDetected).on('change', (change: { newValue: unknown }) => changes.push(change.newValue));
+    handler.update(withTimer(1));
+    assert.equal(await readCharacteristic(schedule, C.OccupancyDetected), 1);
+    handler.update(withTimer(1));
+    handler.update(withTimer(0));
+    assert.equal(await readCharacteristic(schedule, C.OccupancyDetected), 0);
+    handler.update(withTimer(7));
+    assert.equal(await readCharacteristic(schedule, C.OccupancyDetected), 0, 'unexpected value: last known value kept');
+    assert.deepEqual(changes, [1, 0], 'pushed only on change');
+  });
+
+  it('stable subtype; reused from the cache; removed from the cache when the option is off again, other services kept', () => {
+    assert.equal(SCHEDULE_SUBTYPE, 'schedule');
+    const accessory = new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
+    build(accessory, true);
+    const restored = accessory.restoredFromCache();
+    assert.equal(build(restored, true).removedSchedule, false);
+    assert.equal(restored.services.filter((service) => service.UUID === S.OccupancySensor.UUID).length, 3, 'no duplicate');
+    const again = restored.restoredFromCache();
+    const handler = build(again, false);
+    assert.equal(handler.removedSchedule, true);
+    assert.equal(handler.scheduleName, 'Charging scheduled');
+    assert.equal(again.getServiceById(S.OccupancySensor, SCHEDULE_SUBTYPE), undefined);
+    assert.ok(again.getServiceById(S.OccupancySensor, PLUGGED_SUBTYPE) && again.getServiceById(S.OccupancySensor, CHARGING_SUBTYPE));
+    assert.equal(build(again.restoredFromCache(), false).removedSchedule, false, 'nothing left to remove');
+  });
+
+  it('named in the language when created; a cached sensor keeps its name when the language changes', () => {
+    for (const language of ['en', 'fr', 'es'] as const) {
+      const accessory = new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
+      build(accessory, true, LANGUAGE_NAMES[language]);
+      const schedule = accessory.getServiceById(S.OccupancySensor, SCHEDULE_SUBTYPE);
+      assert.equal(schedule?.getCharacteristic(C.Name).value, LANGUAGE_NAMES[language].schedule, language);
+      assert.equal(schedule?.getCharacteristic(C.ConfiguredName).value, LANGUAGE_NAMES[language].schedule, language);
+    }
+    const accessory = new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
+    build(accessory, true, LANGUAGE_NAMES.fr);
+    const restored = accessory.restoredFromCache();
+    const handler = build(restored, true, LANGUAGE_NAMES.es);
+    const schedule = restored.getServiceById(S.OccupancySensor, SCHEDULE_SUBTYPE);
+    assert.equal(schedule?.getCharacteristic(C.Name).value, 'Recharge programmée');
+    assert.equal(schedule?.getCharacteristic(C.ConfiguredName).value, 'Recharge programmée');
+    assert.equal(handler.scheduleName, 'Recharge programmée');
   });
 });
 

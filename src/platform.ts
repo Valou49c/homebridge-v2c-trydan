@@ -24,6 +24,7 @@ import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js';
 import { serialFromDeviceId, uuidSeed } from './v2c/identity.js';
 import { describeError } from './v2c/errors.js';
 import { LocalV2cClient } from './v2c/localClient.js';
+import { hasClampError } from './v2c/alerts.js';
 import { ChargeState } from './v2c/types.js';
 import type { RealTimeReading } from './v2c/types.js';
 
@@ -99,7 +100,9 @@ interface Binding {
 
 /**
  * V2C Trydan dynamic platform (read-only).
- * - Without any valid charger it stays inactive, registers no handler and removes nothing.
+ * - Without any valid charger it stays inactive and registers no handler. With no charger at all (`chargers` absent or
+ *   empty: the user removed them), it removes its cached HomeKit and Matter accessories once Homebridge has finished
+ *   launching. With chargers that are all invalid (a typing error), it removes nothing.
  * - One poller per charger; an accessory is created or found at the first successful reading,
  *   with a UUID derived from the charger ID (it survives IP and name changes).
  * - A cached accessory is removed only once every configured charger has been read at least once
@@ -133,7 +136,14 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
     const { config: parsed, errors } = parseConfig(config);
     if (parsed.chargers.length === 0) {
       const details = errors.map((error) => `${error.field} ${error.reason}`).join(', ');
-      this.log.warn(`No valid charger configured: the V2C Trydan plugin stays inactive.${details === '' ? '' : ` (${details})`}`);
+      const raw: unknown = (config as { chargers?: unknown }).chargers;
+      const none = raw === undefined || (Array.isArray(raw) && raw.length === 0);
+      this.log.warn(`No valid charger configured: the V2C Trydan plugin stays inactive.${details === '' ? '' : ` (${details})`}`
+        + (none ? '' : ' Cached accessories are kept; to remove them, empty the chargers list.'));
+      if (none) {
+        // The cache is restored before didFinishLaunching, and Matter accepts no change before it
+        this.api.on('didFinishLaunching', () => this.#removeAllCached());
+      }
       return;
     }
     for (const error of errors) {
@@ -154,6 +164,46 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
   /** Invoked by Homebridge for each Matter accessory restored from its cache (Matter enabled only). */
   configureMatterAccessory(accessory: MatterAccessory): void {
     this.#matterCache.set(accessory.UUID, accessory);
+  }
+
+  /** No charger configured at all: removes every cached accessory of this platform (HomeKit, and Matter when usable). */
+  #removeAllCached(): void {
+    const hapStale = [...this.accessories.values()];
+    if (hapStale.length > 0) {
+      this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, hapStale);
+      this.accessories.clear();
+    }
+    const matter = this.#usableMatter();
+    const matterStale = matter === undefined ? [] : [...this.#matterCache.values()];
+    this.#matterCache.clear();
+    const report = (matterRemoved: number) => {
+      const total = hapStale.length + matterRemoved;
+      if (total > 0) {
+        this.log.info(`No charger configured: ${total} cached accessor${total === 1 ? 'y' : 'ies'} removed `
+          + `(${hapStale.length} HomeKit, ${matterRemoved} Matter)`);
+      }
+    };
+    if (matter === undefined || matterStale.length === 0) {
+      report(0);
+      return;
+    }
+    matter.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, matterStale)
+      .then(() => report(matterStale.length))
+      .catch((error: unknown) => {
+        report(0);
+        this.log.warn(`Matter accessories could not be removed (${describeError(error)})`);
+      });
+  }
+
+  /** api.matter when Matter is enabled for this bridge and Homebridge is recent enough, otherwise undefined. */
+  #usableMatter(): MatterLike | undefined {
+    let enabled: boolean;
+    try {
+      enabled = this.api.isMatterEnabled?.() === true && this.api.matter !== undefined;
+    } catch {
+      enabled = false;
+    }
+    return enabled && this.api.versionGreaterOrEqual?.(MIN_MATTER_HOMEBRIDGE) === true ? this.api.matter : undefined;
   }
 
   #start(settings: PluginConfig): void {
@@ -199,6 +249,11 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
         commandInProgress: () => slot.binding?.controller?.busy === true,
         commandOrigin: () => slot.binding?.controller?.commandOrigin ?? 'HomeKit',
         lateCommandApplied: (paused) => slot.binding?.controller?.takeLateApplication(paused) === true,
+        alerts: {
+          clampUsed: charger.enableEnergy && charger.enableHousePower,
+          control: charger.enableControl,
+          scheduleShown: charger.showSchedule,
+        },
       });
       const binding: Binding = {
         charger,
@@ -310,12 +365,18 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
       control: this.#hapControl(binding),
       trace: { log: this.log, name: binding.charger.name, origin: 'HomeKit' },
       names: this.#names,
+      showSchedule: binding.charger.showSchedule,
     });
     if (handler.removedOutlet) {
       this.log.info(`${binding.charger.name}: "${handler.outletName}" removed (enableControl is off)`);
-      this.api.updatePlatformAccessories([accessory]);
     } else if (binding.controller !== undefined) {
       this.log.info(`${binding.charger.name}: control enabled ("${handler.outletName}": pause and resume only)`);
+    }
+    if (handler.removedSchedule) {
+      this.log.info(`${binding.charger.name}: "${handler.scheduleName}" removed (showSchedule is off)`);
+    }
+    if (handler.removedOutlet || handler.removedSchedule) {
+      this.api.updatePlatformAccessories([accessory]);
     }
     return handler;
   }
@@ -335,7 +396,7 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
     if (binding.uuid !== uuid && !this.#bind(binding, uuid, serialFromDeviceId(reading.deviceId))) {
       return;
     }
-    this.#bindEnergy(binding, uuidSeed(reading.deviceId), serialFromDeviceId(reading.deviceId), reading.state.firmwareVersion);
+    this.#bindEnergy(binding, uuidSeed(reading.deviceId), serialFromDeviceId(reading.deviceId), reading.state);
     binding.handler?.update(reading);
     this.#updateEnergy(binding, reading);
     this.#pruneWhenAllDiscovered();
@@ -382,7 +443,8 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
    * Creates the Matter accessories of an identified charger (enableEnergy, Matter enabled): the charger (the outlet
    * with enableControl, otherwise the sensor) and the house sensor with enableHousePower.
    */
-  #bindEnergy(binding: Binding, deviceUuidSeed: string, serial: string, firmware: string | undefined): void {
+  #bindEnergy(binding: Binding, deviceUuidSeed: string, serial: string, state: RealTimeReading['state']): void {
+    const firmware = state.firmwareVersion;
     const matter = this.#matter;
     const store = this.#energyStore;
     if (matter === undefined || store === undefined || !binding.charger.enableEnergy || binding.energy !== undefined) {
@@ -448,6 +510,10 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
       staleTimer: undefined,
     };
     binding.energy = energy;
+    if (energy.house !== undefined && hasClampError(state)) {
+      // Clamp meter error at the very first reading: registered without any power value, then unreachable
+      energy.house.setUnavailable('clamp meter error');
+    }
     // Chosen now: the removal of the replaced accessories (same tick) waits for `ready`, but empties the cache map
     const cachedRetired = retired.filter((entry) => this.#matterCache.has(entry.uuid));
     energy.ready = this.#registerEnergy(matter, chargerName, energy, cachedRetired);
@@ -526,8 +592,14 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
     const now = this.#now();
     integrator.add(now, displayedChargePowerW(state));
     // House sensor (enableHousePower): the same reading, no extra request. Off: houseWh is not fed, only kept
+    // Clamp meter error (SlaveError not 0): HousePower cannot be trusted; no house value and no house energy until it
+    // is back to 0, then a new reference (the interval before the error reading is not integrated either)
+    const clampError = energy.house !== undefined && hasClampError(state);
     let houseW: number | undefined;
-    if (energy.house !== undefined) {
+    if (clampError) {
+      houseIntegrator.interrupt();
+      energy.smoother.reset();
+    } else if (energy.house !== undefined) {
       houseW = energy.smoother.next({
         at: now, paused: state.paused, chargeState: state.chargeState, chargePowerW: state.chargePowerW, houseW: housePowerW(state),
       });
@@ -542,7 +614,11 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
     } else {
       energy.charger.update(matterPowerValues(state), integrator.totalWh);
     }
-    energy.house?.update(matterHouseValues(houseW), houseIntegrator.totalWh);
+    if (clampError) {
+      energy.house?.setUnavailable('clamp meter error');
+    } else {
+      energy.house?.update(matterHouseValues(houseW), houseIntegrator.totalWh);
+    }
     this.#armStaleTimer(binding, energy);
   }
 

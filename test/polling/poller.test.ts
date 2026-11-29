@@ -2,7 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import { ChargerPoller, LONG_OUTAGE_MS, MAX_BACKOFF_MS, backoffDelay, realScheduler } from '../../src/polling/poller.js';
-import type { PollerLogger } from '../../src/polling/poller.js';
+import type { PollerLogger, PollerOptions } from '../../src/polling/poller.js';
 import { NetworkError, TimeoutError } from '../../src/v2c/errors.js';
 import { parseRealTimeData } from '../../src/v2c/parseRealTimeData.js';
 import type { RealTimeReading } from '../../src/v2c/types.js';
@@ -22,7 +22,7 @@ const CONNECTED = reading(LOCAL_RESPONSES.realtimeConnected);
 const CHARGING = reading(LOCAL_RESPONSES.realtimeCharging);
 const OFFLINE = new NetworkError('ECONNREFUSED');
 
-function setup(steps: Step[], onReading?: (reading: RealTimeReading) => void) {
+function setup(steps: Step[], onReading?: (reading: RealTimeReading) => void, alerts?: PollerOptions['alerts']) {
   const clock = new FakeClock();
   const client = new ScriptedClient(steps);
   const lines: { level: keyof PollerLogger; message: string }[] = [];
@@ -35,6 +35,7 @@ function setup(steps: Step[], onReading?: (reading: RealTimeReading) => void) {
   const poller = new ChargerPoller({
     name: 'Garage', host: '192.0.2.10', client, intervalMs: INTERVAL, log, scheduler: clock, now: () => clock.now,
     onReading: onReading ?? ((r) => readings.push(r)),
+    alerts,
   });
   const at = (level: keyof PollerLogger) => lines.filter((line) => line.level === level).map((line) => line.message);
   return { clock, client, poller, lines, at, readings };
@@ -322,3 +323,61 @@ describe('ChargerPoller: long outage warning', () => {
   });
 });
 
+
+describe('ChargerPoller alerts', () => {
+  const ALERTS = { clampUsed: true, control: true, scheduleShown: false };
+
+  it('charge states 4, 5 and 6 are logged at warn when they appear, the return at info, once each', async () => {
+    const steps = [CONNECTED, reading(LOCAL_RESPONSES.realtimeConnected, { ChargeState: 6 }), reading(LOCAL_RESPONSES.realtimeConnected, { ChargeState: 6 }),
+      CONNECTED, reading(LOCAL_RESPONSES.realtimeConnected, { ChargeState: 4 }), reading(LOCAL_RESPONSES.realtimeConnected, { ChargeState: 5 }), CONNECTED];
+    const { clock, poller, at } = setup(steps);
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(60_000);
+    assert.deepEqual(at('warn'), [
+      'Garage: charge state Connected -> VentilationRequired (code 6, ventilation required)',
+      'Garage: charge state Connected -> Fault (code 4, system fail or leak detected)',
+      'Garage: charge state Fault -> Error (code 5, CP state E or ground fail)',
+    ]);
+    assert.deepEqual(at('info').filter((line) => line.includes('charge state')), [
+      'Garage: charge state Connected', 'Garage: charge state VentilationRequired -> Connected', 'Garage: charge state Error -> Connected',
+    ]);
+    poller.stop();
+  });
+
+  it('a fault state at the first reading is warned', async () => {
+    const { clock, poller, at } = setup([reading(LOCAL_RESPONSES.realtimeConnected, { ChargeState: 6 })]);
+    poller.start();
+    await clock.advance(0);
+    assert.deepEqual(at('warn'), ['Garage: charge state VentilationRequired (code 6, ventilation required)']);
+    poller.stop();
+  });
+
+  it('clamp error and disabled charger: transitions only, prefixed with the name, never the address', async () => {
+    const faulty = reading(LOCAL_RESPONSES.realtimeConnected, { SlaveError: 7, Locked: 1 });
+    const steps = [CONNECTED, faulty, faulty, faulty, CONNECTED];
+    const { clock, poller, at, lines } = setup(steps, undefined, ALERTS);
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(50_000);
+    assert.deepEqual(at('warn'), [
+      'Garage: clamp meter error 07 (Slave not found); the house power is not shown',
+      'Garage: charger disabled (Locked); pause and resume commands are refused',
+    ]);
+    assert.deepEqual(at('info').filter((line) => line.includes('clamp') || line.includes('enabled')), [
+      'Garage: clamp meter back to normal (SlaveError 00)', 'Garage: charger enabled again',
+    ]);
+    assert.ok(lines.filter((line) => line.level !== 'debug').every((line) => !line.message.includes('192.0.2.10')));
+    poller.stop();
+  });
+
+  it('without the alerts option (no enableHousePower): the clamp error stays at debug', async () => {
+    const { clock, poller, at } = setup([CONNECTED, reading(LOCAL_RESPONSES.realtimeConnected, { SlaveError: 7 })]);
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(10_000);
+    assert.deepEqual(at('warn'), []);
+    assert.ok(at('debug').includes('Garage: clamp meter error 07 (Slave not found)'));
+    poller.stop();
+  });
+});

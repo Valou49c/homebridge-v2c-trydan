@@ -43,5 +43,5 @@ Provenance requires a public repository.
 
 ## 4. Verified by Homebridge
 
-Criteria: <https://github.com/homebridge/plugins/wiki/Verified-Plugins>. Once the package is on npm, open an issue with
-the template of <https://github.com/homebridge/plugins/issues/new/choose>.
+The plugin was verified by Homebridge on 2026-11-28 (homebridge/plugins#1403); the badge is at the top of the README.
+Criteria, to keep meeting with each version: <https://github.com/homebridge/plugins/wiki/Verified-Plugins>.

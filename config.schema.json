@@ -83,6 +83,12 @@
                 "functionBody": "return model.chargers && model.chargers[arrayIndices] && model.chargers[arrayIndices].enableEnergy === true;"
               },
               "description": "Off by default; no effect when the option above is off. Needs the V2C current clamp (without it the value is meaningless). Adds the Matter sensor \"House\" (grid minus charge), counted in the Home app's Power summary. During a charge the charger may under-estimate the house by about 300 W. Turned off, the energy already counted is kept."
+            },
+            "showSchedule": {
+              "title": "Show whether the charger's schedule is enabled (\"Charging scheduled\" sensor)",
+              "type": "boolean",
+              "default": false,
+              "description": "Off by default. On: adds a read-only occupancy sensor \"Charging scheduled\", detected while the schedule set in the V2C app is enabled on the charger (its Timer setting). It says that a schedule is on, not that a charge is about to start; usable as an automation trigger. Read-only: the plugin never changes the schedule."
             }
           }
         }
@@ -110,7 +116,8 @@
         "chargers[].host",
         "chargers[].enableControl",
         "chargers[].enableEnergy",
-        "chargers[].enableHousePower"
+        "chargers[].enableHousePower",
+        "chargers[].showSchedule"
       ]
     },
     {

@@ -333,6 +333,27 @@ describe('Matter outlet "Borne" (enableControl): measurement and command', () =>
     assert.deepEqual(charger.writes, [true]);
   });
 
+  it('charger disabled (Locked 1): Matter on and off refused with Failure, nothing written; the outlet keeps measuring', async () => {
+    const { charger, clock, launch, matter, at } = setup({ enableControl: true });
+    assert.ok(matter);
+    charger.chargeState = 2;
+    charger.chargePowerW = 7200;
+    charger.patch = { Locked: 1 };
+    await launch();
+    await flush();
+    await assert.rejects(matter.invoke(OUTLET_UUID, 'off'), Failure);
+    await assert.rejects(matter.invoke(OUTLET_UUID, 'on'), Failure);
+    assert.deepEqual(charger.writes, []);
+    assert.equal(matter.value(OUTLET_UUID, 'onOff', 'onOff'), true);
+    assert.equal(power(matter, OUTLET_UUID), 7_200_000);
+    assert.equal(matter.value(OUTLET_UUID, 'bridgedDeviceBasicInformation', 'reachable'), undefined, 'never set unreachable');
+    assert.ok(at('warn').includes('Garage: pause requested by Matter refused (charger disabled)'));
+    charger.patch = {};
+    await clock.advance(10_000);
+    await matter.invoke(OUTLET_UUID, 'off');
+    assert.deepEqual(charger.writes, [true], 'enabled again: allowed');
+  });
+
   it('toggle from charging pauses; from paused resumes', async () => {
     const { charger, clock, launch, matter } = setup({ enableControl: true });
     assert.ok(matter);
@@ -722,6 +743,88 @@ describe('Matter sensor "Maison" (enableHousePower)', () => {
     charger.paused = 0;
     await clock.advance(30_000);
     checkSum('resumed');
+  });
+
+  it('clamp meter error (SlaveError not 0): "Maison" unreachable without any value, no house energy, "Borne" unchanged; back to 0: resumes', async () => {
+    const { fake, clock, charger, launch, matter, storagePath, at } = setup({ enableHousePower: true });
+    assert.ok(matter);
+    charger.chargeState = 2;
+    charger.chargePowerW = 7200;
+    charger.houseBaseW = 3600; // 1 Wh per second
+    await launch();
+    await clock.advance(100_000); // 100 Wh
+    assert.equal(power(matter, HOUSE_UUID), 3_600_000);
+    const before = matter.updates.length;
+    charger.patch = { SlaveError: 7 };
+    await clock.advance(10_000);
+    assert.equal(power(matter, HOUSE_UUID), null);
+    assert.equal(matter.value(HOUSE_UUID, 'bridgedDeviceBasicInformation', 'reachable'), false);
+    assert.ok(at('debug').includes('Garage: Matter "Maison" unreachable (clamp meter error)'));
+    assert.ok(at('warn').includes('Garage: clamp meter error 07 (Slave not found); the house power is not shown'));
+    // "Borne" keeps measuring and stays reachable
+    assert.equal(power(matter, SENSOR_UUID), 7_200_000);
+    assert.equal(matter.value(SENSOR_UUID, 'bridgedDeviceBasicInformation', 'reachable'), undefined);
+    await clock.advance(600_000); // during the error: no house energy
+    const housePowers = matter.updates.slice(before).filter((update) => update.uuid === HOUSE_UUID && update.cluster === 'electricalPowerMeasurement');
+    assert.deepEqual(housePowers.map((update) => update.attributes.activePower), [null], 'one push of "no measurement", no value');
+    // Back to 0: reachable again, a new reference (nothing for the interval before the first good reading)
+    charger.patch = { SlaveError: 0 };
+    await clock.advance(10_000);
+    assert.equal(power(matter, HOUSE_UUID), 3_600_000);
+    assert.equal(matter.value(HOUSE_UUID, 'bridgedDeviceBasicInformation', 'reachable'), true);
+    assert.ok(at('info').includes('Garage: clamp meter back to normal (SlaveError 00)'));
+    await clock.advance(100_000); // 100 Wh
+    fake.emit('shutdown');
+    // 100 Wh before the error + 100 Wh after it; the 610 s of the error (610 Wh) are not counted
+    const houseWh = readSaved(storagePath).chargers[SERIAL]?.houseWh ?? 0;
+    assert.ok(houseWh >= 195 && houseWh <= 212, `nothing integrated during the error, got ${houseWh} Wh`);
+  });
+
+  it('clamp meter error at the very first reading: "Maison" registered without a value and unreachable before any value is published', async () => {
+    const { clock, charger, launch, matter } = setup({ enableHousePower: true });
+    assert.ok(matter);
+    charger.houseBaseW = 455;
+    charger.patch = { SlaveError: 10 };
+    await launch();
+    await flush();
+    const declared = matter.accessory(HOUSE_UUID).clusters as { electricalPowerMeasurement?: { activePower?: unknown } } | undefined;
+    assert.equal(declared?.electricalPowerMeasurement?.activePower, null, 'declared without a value');
+    const house = matter.updates.filter((update) => update.uuid === HOUSE_UUID);
+    assert.deepEqual(house[0], { uuid: HOUSE_UUID, cluster: 'bridgedDeviceBasicInformation', attributes: { reachable: false }, duringHandler: false },
+      'the first update is "unreachable"');
+    assert.ok(house.filter((update) => update.cluster === 'electricalPowerMeasurement').every((update) => update.attributes.activePower === null));
+    await clock.advance(30_000);
+    assert.ok(matter.updates.filter((update) => update.uuid === HOUSE_UUID && update.cluster === 'electricalPowerMeasurement')
+      .every((update) => update.attributes.activePower === null), 'still no value');
+    charger.patch = {};
+    await clock.advance(10_000);
+    assert.equal(power(matter, HOUSE_UUID), 455_000);
+    assert.equal(matter.value(HOUSE_UUID, 'bridgedDeviceBasicInformation', 'reachable'), true);
+  });
+
+  it('clamp meter error at the first reading, "Maison" restored from cache: no value pushed, unreachable first', async () => {
+    const matter = new FakeMatter();
+    const { charger, launch, platform } = setup({ matter, storagePath: tempDir(), enableHousePower: true });
+    platform.configureMatterAccessory(cachedSensor(matter, SENSOR_UUID, 'Borne', 1_000_000));
+    platform.configureMatterAccessory(cachedSensor(matter, HOUSE_UUID, 'Maison', 5_000_000));
+    charger.patch = { SlaveError: 7 };
+    await launch();
+    await flush(20);
+    const house = matter.updates.filter((update) => update.uuid === HOUSE_UUID);
+    assert.equal(house[0]?.cluster, 'bridgedDeviceBasicInformation');
+    assert.deepEqual(house[0]?.attributes, { reachable: false });
+    assert.ok(house.filter((update) => update.cluster === 'electricalPowerMeasurement').every((update) => update.attributes.activePower === null));
+    assert.ok((energyMwh(matter, HOUSE_UUID) ?? 0) >= 5_000_000, 'the cached total is kept');
+  });
+
+  it('SlaveError absent (older firmware): "Maison" unchanged', async () => {
+    const { charger, launch, matter } = setup({ enableHousePower: true });
+    assert.ok(matter);
+    charger.houseBaseW = 455;
+    charger.omit = ['SlaveError'];
+    await launch();
+    await flush();
+    assert.equal(power(matter, HOUSE_UUID), 455_000);
   });
 
   it('house energy integrated from the smoothed power, saved as houseWh, no integration across an outage', async () => {

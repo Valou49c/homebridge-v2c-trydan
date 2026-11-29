@@ -37,5 +37,9 @@ username, never your production instance).
 - Simulated from the observations of the real charger: state C kept while paused, `ChargePower` keeps the pre-pause
   value for 15 s, a resume shows 0 W for 5 s then ramps up to 7.2 kW over 20 s, a varying house load added to
   `HousePower`, `ChargeEnergy` accumulating while charging and reset when the vehicle is unplugged.
+- **Alerts, typed in its terminal** (applied from the next reading; `help` lists them): `slave <0-99>` (`SlaveError`,
+  clamp meter), `locked <0|1>` (`Locked`, charger disabled), `timer <0|1>` (`Timer`, schedule), `state <4|5|6>`
+  (`ChargeState` forced, at 0 W), `state auto` (back to the scenario), `status`. No network surface is added: the
+  HTTP server is unchanged.
 
 Stop it with Ctrl+C.

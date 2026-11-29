@@ -37,13 +37,15 @@ describe('V2CTrydanPlatform activation', () => {
     ['chargers not an array', { chargers: 'x' }],
   ];
   for (const [label, extra] of inactive) {
-    it(`stays inactive with ${label}: one warning, no handler`, () => {
+    const none = !('chargers' in extra) || (Array.isArray(extra.chargers) && extra.chargers.length === 0);
+    it(`stays inactive with ${label}: one warning, ${none ? 'only the removal of the cache at launch' : 'no handler, cache kept'}`, () => {
       const { log, api, logs, listeners } = createFakes();
       new V2CTrydanPlatform(log, config(extra), api);
-      assert.equal(listeners.length, 0);
+      assert.deepEqual(listeners.map((listener) => listener.event), none ? ['didFinishLaunching'] : []);
       assert.equal(logs.length, 1);
       assert.equal(logs[0]?.level, 'warn');
       assert.match(logs[0]?.message ?? '', /No valid charger configured/);
+      assert.equal(/Cached accessories are kept; to remove them, empty the chargers list\./.test(logs[0]?.message ?? ''), !none);
     });
   }
 

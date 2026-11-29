@@ -7,7 +7,7 @@ import { LANGUAGES } from '../../src/i18n.js';
 import { V2cConfigError } from '../../src/v2c/errors.js';
 
 const GARAGE = { name: 'Garage', host: '192.0.2.10' };
-const GARAGE_OUT = { ...GARAGE, enableControl: false, enableEnergy: false, enableHousePower: false };
+const GARAGE_OUT = { ...GARAGE, enableControl: false, enableEnergy: false, enableHousePower: false, showSchedule: false };
 
 function errorsOf(raw: unknown): string[] {
   return parseConfig(raw).errors.map((error) => {
@@ -26,7 +26,8 @@ describe('parseConfig', () => {
   it('trims names and hosts, and uses 10 s by default', () => {
     const result = parseConfig({ chargers: [{ name: '  Garage ', host: ' trydan.local ' }] });
     assert.deepEqual(result.config, {
-      chargers: [{ name: 'Garage', host: 'trydan.local', enableControl: false, enableEnergy: false, enableHousePower: false }],
+      chargers: [{ name: 'Garage', host: 'trydan.local', enableControl: false, enableEnergy: false, enableHousePower: false,
+        showSchedule: false }],
       pollIntervalSeconds: DEFAULT_POLL_INTERVAL_S,
       language: 'en',
     });
@@ -72,14 +73,16 @@ describe('parseConfig', () => {
 
   it('duplicate hosts (case-insensitive): the first entry is kept', () => {
     const result = parseConfig({ chargers: [GARAGE, { name: 'Copy', host: '192.0.2.10' }, { name: 'B', host: 'Trydan' }, { name: 'C', host: 'trydan' }] });
-    assert.deepEqual(result.config.chargers, [GARAGE_OUT, { name: 'B', host: 'Trydan', enableControl: false, enableEnergy: false, enableHousePower: false }]);
+    assert.deepEqual(result.config.chargers, [GARAGE_OUT, { name: 'B', host: 'Trydan', enableControl: false, enableEnergy: false, enableHousePower: false,
+      showSchedule: false }]);
     assert.deepEqual(errorsOf({ chargers: [GARAGE, { name: 'Copy', host: '192.0.2.10' }] }), ['chargers[1].host DUPLICATE_HOST']);
   });
 
   it('an invalid entry among valid ones is skipped, the others continue', () => {
     const second = { name: 'Carport', host: '192.0.2.11' };
     const result = parseConfig({ chargers: [GARAGE, { name: 'Bad', host: 'http://x' }, second] });
-    assert.deepEqual(result.config.chargers, [GARAGE_OUT, { ...second, enableControl: false, enableEnergy: false, enableHousePower: false }]);
+    assert.deepEqual(result.config.chargers, [GARAGE_OUT, { ...second, enableControl: false, enableEnergy: false, enableHousePower: false,
+      showSchedule: false }]);
     assert.deepEqual(result.errors.map((error) => error.field), ['chargers[1].host']);
   });
 
@@ -151,6 +154,20 @@ describe('parseConfig', () => {
   });
 });
 
+describe('parseConfig: showSchedule', () => {
+  it('false by default, per charger; other types -> false with INVALID_TYPE', () => {
+    assert.equal(parseConfig({ chargers: [GARAGE] }).config.chargers[0]?.showSchedule, false);
+    const result = parseConfig({ chargers: [{ ...GARAGE, showSchedule: true }, { name: 'Carport', host: '192.0.2.11' }] });
+    assert.deepEqual(result.config.chargers.map((charger) => charger.showSchedule), [true, false]);
+    assert.deepEqual(result.errors, []);
+    for (const value of ['true', 1, null]) {
+      const invalid = parseConfig({ chargers: [{ ...GARAGE, showSchedule: value }] });
+      assert.equal(invalid.config.chargers[0]?.showSchedule, false);
+      assert.deepEqual(invalid.errors.map((error) => `${error.field} ${error.reason}`), ['chargers[0].showSchedule INVALID_TYPE']);
+    }
+  });
+});
+
 describe('parseConfig: language', () => {
   it('en by default; en, fr and es accepted', () => {
     assert.equal(parseConfig({ chargers: [GARAGE] }).config.language, 'en');
@@ -179,8 +196,8 @@ describe('config.schema.json', () => {
       layout: { key?: string; items?: string[] }[];
     };
     const properties = schema.schema.properties.chargers.items.properties;
-    const flags = Object.keys(parseConfig({ chargers: [GARAGE] }).config.chargers[0] ?? {}).filter((key) => key.startsWith('enable'));
-    assert.deepEqual(flags, ['enableControl', 'enableEnergy', 'enableHousePower']);
+    const flags = Object.keys(parseConfig({ chargers: [GARAGE] }).config.chargers[0] ?? {}).filter((key) => key !== 'name' && key !== 'host');
+    assert.deepEqual(flags, ['enableControl', 'enableEnergy', 'enableHousePower', 'showSchedule']);
     const items = schema.layout.find((entry) => entry.key === 'chargers')?.items ?? [];
     for (const flag of flags) {
       assert.equal(properties[flag]?.type, 'boolean', flag);

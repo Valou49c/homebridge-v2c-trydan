@@ -87,6 +87,18 @@ the same 35 fields.
   `HousePower` is then the consumption or the grid flow are unknown: the house value of the plugin (`HousePower −
   ChargePower`) may be wrong (hypothesis). `FVPower` and `BatteryPower` are not exposed by the plugin.
 
+### What the plugin shows from the other fields (0.6.0)
+
+Never observed other than `SlaveError` `0`, `Locked` `0` and `ChargeState` `0`, `1`, `2`: the behaviour below is
+tested with simulated readings only.
+
+- `SlaveError` not `0` (clamp meter error): a warning in the log (for `04` waiting Wi-Fi and `05` waiting
+  communication, only after 60 s), an info line when back to `0`, at debug level only without `enableHousePower`.
+  "House" shows "No Response" and counts no energy meanwhile: the value of `HousePower` during an error is unknown.
+- `Locked` `1` (charger disabled): a warning, a fault on the two HomeKit sensors, pause and resume refused.
+- `ChargeState` `4`, `5`, `6`: a warning and a fault on the two HomeKit sensors; with `6` the vehicle stays plugged in.
+- `Timer`: the optional sensor "Charging scheduled" (`showSchedule`).
+
 ## Writes
 
 Policy: [ADR 0002](adr/0002-write-policy.md) (only `Paused` 0/1, read-back confirmation, no retry).
@@ -150,3 +162,6 @@ ignored.
 7. With solar production (and a home battery): sign of `GridPower` when exporting, meaning of `HousePower`, and the
    right house formula. A `RealTimeData` reading taken while the sun produces (with `ID`, `SSID` and `IP` removed)
    and the values of the V2C app at the same moment would answer it.
+8. `SlaveError` on a charger without the V2C clamp meter: `0`, or a permanent code? And `HousePower` during a clamp
+   error.
+9. `Locked` `1` during a charge: does the charge stop, and what do `ChargeState` and `Paused` show?

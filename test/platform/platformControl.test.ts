@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 
 import type { PlatformConfig } from 'homebridge';
 
-import { CONTROL_SUBTYPE } from '../../src/homekit/chargerAccessory.js';
+import { CONTROL_SUBTYPE, SCHEDULE_SUBTYPE } from '../../src/homekit/chargerAccessory.js';
 import { V2CTrydanPlatform } from '../../src/platform.js';
 import { PLATFORM_NAME } from '../../src/settings.js';
 import { uuidSeed } from '../../src/v2c/identity.js';
@@ -214,3 +214,52 @@ describe('V2CTrydanPlatform: origin of pause/resume transitions', () => {
   });
 });
 
+
+describe('V2CTrydanPlatform with showSchedule', () => {
+  function withSchedule(showSchedule: boolean, cache: FakePlatformAccessory[] = [], language?: string) {
+    const fake = createApi();
+    const { log, at } = createLog();
+    const clock = new FakeClock();
+    const charger = new FakeCharger();
+    const config: PlatformConfig = {
+      platform: PLATFORM_NAME, name: 'V2C Trydan', chargers: [{ name: 'Garage', host: '192.0.2.10', showSchedule }], pollIntervalSeconds: 10,
+      ...(language === undefined ? {} : { language }),
+    };
+    const platform = new V2CTrydanPlatform(log, config, fake.api, { createClient: () => charger, scheduler: clock, now: () => clock.now });
+    for (const accessory of cache) {
+      platform.configureAccessory(asPlatformAccessory(accessory));
+    }
+    const launch = async () => {
+      fake.emit('didFinishLaunching');
+      await clock.advance(0);
+    };
+    return { fake, at, clock, charger, launch };
+  }
+
+  it('on: "Charging scheduled" created in the language, follows Timer, never writes', async () => {
+    const { fake, clock, charger, launch, at } = withSchedule(true, [], 'fr');
+    charger.patch = { Timer: 1 };
+    await launch();
+    const schedule = fake.registered[0]?.getServiceById(S.OccupancySensor, SCHEDULE_SUBTYPE);
+    assert.ok(schedule);
+    assert.equal(schedule.getCharacteristic(C.Name).value, 'Recharge programmée');
+    assert.equal(await readCharacteristic(schedule, C.OccupancyDetected), 1);
+    charger.patch = { Timer: 0 };
+    await clock.advance(10_000);
+    assert.equal(await readCharacteristic(schedule, C.OccupancyDetected), 0);
+    assert.ok(at('info').includes('Garage: charging schedule disabled (Timer)'));
+    assert.deepEqual(charger.writes, []);
+  });
+
+  it('turned off: the cached sensor is removed, not the accessory', async () => {
+    const cached = new FakePlatformAccessory('Garage', hap.uuid.generate(uuidSeed('DEVICE_1')));
+    cached.context = { host: '192.0.2.10', name: 'Garage' };
+    cached.addService(S.OccupancySensor, 'Recharge programmée', SCHEDULE_SUBTYPE);
+    const { fake, at, launch } = withSchedule(false, [cached]);
+    await launch();
+    assert.equal(cached.getServiceById(S.OccupancySensor, SCHEDULE_SUBTYPE), undefined);
+    assert.ok(at('info').includes('Garage: "Recharge programmée" removed (showSchedule is off)'));
+    assert.deepEqual(fake.unregistered, []);
+    assert.ok(fake.updated.includes(cached));
+  });
+});

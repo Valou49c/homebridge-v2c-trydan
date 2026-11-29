@@ -7,6 +7,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 changes; they are marked **Breaking**. 0.5.0 is the first version published on npm; the earlier ones were not
 published.
 
+## 0.6.0 - 2026-11-29
+
+### Added
+
+- Alerts from values the charger already reports (read-only, nothing new is written to the charger):
+  - clamp meter error (`SlaveError`): a warning when it appears (codes `04` and `05` only after 60 s) and a line
+    when it ends; meanwhile the Matter "House" sensor shows "No Response" and counts no energy. Without
+    `enableHousePower`, these lines are at debug level only and "House" is not affected;
+  - charger disabled (`Locked`): a warning, a fault on "Vehicle plugged in" and "Charging", and pause and resume
+    are refused;
+  - states 4, 5 and 6: a warning; state 6 (ventilation required) now shows a fault too, like 4 and 5.
+- Option `showSchedule` (per charger, off by default): read-only HomeKit sensor "Charging scheduled" ("Recharge
+  programmée", "Carga programada"), detected while the charger's schedule is enabled.
+
+### Changed
+
+- The plugin is verified by Homebridge (verified on 2026-11-28); the README shows the badge.
+
+### Fixed
+
+- With no charger configured (`chargers` empty or absent), the cached HomeKit and Matter accessories are removed at
+  start (one info line with their number); before, the tiles of a removed charger stayed in the Home app. When the
+  chargers are all invalid (a typing error), nothing is removed, and the warning says how to remove them.
+
 ## 0.5.1 - 2026-11-28
 
 ### Fixed

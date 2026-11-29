@@ -1,7 +1,7 @@
 // Plugin configuration (ADR 0001: local HTTP, no API key).
 // { "platform": "V2CTrydan", "name": "V2C Trydan", "language": "en",
 //   "chargers": [ { "name": "Garage", "host": "<charger-ip>", "enableControl": false, "enableEnergy": false,
-//                   "enableHousePower": false } ],
+//                   "enableHousePower": false, "showSchedule": false } ],
 //   "pollIntervalSeconds": 10 }
 
 import { DEFAULT_LANGUAGE, isLanguage } from './i18n.js';
@@ -25,6 +25,8 @@ export interface ChargerConfig {
    * False by default.
    */
   enableHousePower: boolean;
+  /** Adds the read-only HomeKit sensor "Charging scheduled" (the charger's Timer setting). False by default. */
+  showSchedule: boolean;
 }
 
 export interface PluginConfig {
@@ -88,11 +90,12 @@ function parseCharger(raw: unknown, index: number, errors: V2cConfigError[]): Ch
   const enableControl = parseFlag(raw.enableControl, `${path}.enableControl`, errors);
   const enableEnergy = parseFlag(raw.enableEnergy, `${path}.enableEnergy`, errors);
   const enableHousePower = parseFlag(raw.enableHousePower, `${path}.enableHousePower`, errors);
+  const showSchedule = parseFlag(raw.showSchedule, `${path}.showSchedule`, errors);
 
   if (!valid || typeof name !== 'string' || typeof host !== 'string') {
     return undefined;
   }
-  return { name: name.trim(), host: host.trim(), enableControl, enableEnergy, enableHousePower };
+  return { name: name.trim(), host: host.trim(), enableControl, enableEnergy, enableHousePower, showSchedule };
 }
 
 

@@ -157,6 +157,35 @@ describe('PauseController: refusals', () => {
     assert.deepEqual(charger.writes, []);
   });
 
+  it('charger disabled (Locked 1): pause and resume refused (DISABLED), nothing sent, even the value already cached', async () => {
+    const { charger, poller, display, controller, at } = setup();
+    const disabled = (paused: boolean): RealTimeReading => {
+      const reading = charger.reading();
+      return { ...reading, state: { ...reading.state, disabled: true, paused } };
+    };
+    poller.lastReading = disabled(false);
+    await refused(controller.requestOn(false, display), 'DISABLED');
+    await refused(controller.requestOn(true, display), 'DISABLED');
+    poller.lastReading = disabled(true);
+    await refused(controller.requestOn(true, display), 'DISABLED');
+    assert.deepEqual(charger.writes, []);
+    assert.deepEqual(display.events, []);
+    assert.deepEqual(at('warn'), [
+      'Garage: pause requested by HomeKit refused (charger disabled)',
+      'Garage: resume requested by HomeKit refused (charger disabled)',
+      'Garage: resume requested by HomeKit refused (charger disabled)',
+    ]);
+    // Enabled again (Locked 0), or Locked unexpected (undefined): allowed as before
+    for (const value of [false, undefined]) {
+      const reading = charger.reading();
+      poller.lastReading = { ...reading, state: { ...reading.state, disabled: value } };
+      assert.notEqual(poller.lastReading.state.paused, true);
+    }
+    await controller.requestOn(false, display);
+    assert.deepEqual(charger.writes, [true]);
+    await controller.whenIdle();
+  });
+
   it('a command during the write or its verification', async () => {
     const { clock, charger, display, controller, at } = setup();
     charger.applyAfterReads = 2;

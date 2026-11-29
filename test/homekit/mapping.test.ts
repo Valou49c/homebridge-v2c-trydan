@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 
 import {
   ACTIVE_CHARGE_MIN_W, GENERAL_FAULT, NO_FAULT, OCCUPANCY_DETECTED, OCCUPANCY_NOT_DETECTED,
-  chargingValue, isActivelyCharging, outletInUseValue, outletOnValue, statusFaultValue, toHomeKitValues, vehicleConnectedValue,
+  chargingValue, isActivelyCharging, outletInUseValue, outletOnValue, scheduledValue, statusFaultValue, toHomeKitValues,
+  vehicleConnectedValue,
 } from '../../src/homekit/mapping.js';
 import type { ChargingInputs } from '../../src/homekit/mapping.js';
 import { parseRealTimeData } from '../../src/v2c/parseRealTimeData.js';
@@ -31,13 +32,14 @@ describe('HomeKit mapping', () => {
       [ChargeState.Waiting, N, N, NO_FAULT],
       [ChargeState.Connected, D, N, NO_FAULT],
       [ChargeState.Charging, D, D, NO_FAULT],
-      [ChargeState.VentilationRequired, D, N, NO_FAULT],
+      [ChargeState.VentilationRequired, D, N, GENERAL_FAULT],
       [ChargeState.Fault, N, N, GENERAL_FAULT],
       [ChargeState.Error, N, N, GENERAL_FAULT],
       [ChargeState.Unknown, N, N, NO_FAULT],
     ];
     for (const [state, connected, charging, fault] of table) {
-      assert.deepEqual(toHomeKitValues(inputs(state, false, 6937), undefined), { vehicleConnected: connected, charging, statusFault: fault }, state);
+      const expected = { vehicleConnected: connected, charging, statusFault: fault, scheduled: N };
+      assert.deepEqual(toHomeKitValues(inputs(state, false, 6937), undefined), expected, state);
     }
   });
 
@@ -49,14 +51,14 @@ describe('HomeKit mapping', () => {
     }
     const charging = toHomeKitValues(inputs(ChargeState.Charging, false, 6937), undefined);
     const fault = toHomeKitValues(inputs(ChargeState.Fault, false, 0), charging);
-    assert.deepEqual(fault, { vehicleConnected: D, charging: N, statusFault: GENERAL_FAULT });
+    assert.deepEqual(fault, { vehicleConnected: D, charging: N, statusFault: GENERAL_FAULT, scheduled: N });
     assert.deepEqual(toHomeKitValues(inputs(ChargeState.Unknown, false, 0), fault).vehicleConnected, D);
   });
 
   it('connected, not paused, not charging (schedule out of range) -> plugged, not charging', () => {
     const { state } = parseRealTimeData(JSON.parse(fixtureBody(LOCAL_RESPONSES.realtimeConnected)));
     assert.equal(state.paused, false);
-    assert.deepEqual(toHomeKitValues(state, undefined), { vehicleConnected: D, charging: N, statusFault: NO_FAULT });
+    assert.deepEqual(toHomeKitValues(state, undefined), { vehicleConnected: D, charging: N, statusFault: NO_FAULT, scheduled: state.timerEnabled ? D : N });
   });
 
   it('charging is never deduced from paused alone, and never while paused', () => {
@@ -67,6 +69,34 @@ describe('HomeKit mapping', () => {
     assert.equal(chargingValue(inputs(ChargeState.Charging, true, 6945.3)), N);
     assert.equal(chargingValue(inputs(ChargeState.Charging, false, 6945.3)), D);
     assert.equal(statusFaultValue(ChargeState.Charging), NO_FAULT);
+  });
+
+  it('a disabled charger (Locked 1) is a fault on both sensors; Locked absent or unexpected is not', () => {
+    for (const state of [ChargeState.Waiting, ChargeState.Connected, ChargeState.Charging]) {
+      assert.equal(statusFaultValue(state, true), GENERAL_FAULT, state);
+      assert.equal(statusFaultValue(state, false), NO_FAULT, state);
+      assert.equal(statusFaultValue(state, undefined), NO_FAULT, state);
+    }
+    const values = toHomeKitValues({ ...inputs(ChargeState.Connected, false, 0), disabled: true }, undefined);
+    assert.deepEqual(values, { vehicleConnected: D, charging: N, statusFault: GENERAL_FAULT, scheduled: N });
+    assert.equal(toHomeKitValues({ ...inputs(ChargeState.Connected, false, 0), disabled: false }, values).statusFault, NO_FAULT);
+  });
+
+  it('ventilation required (state D, code 6): fault, and the vehicle stays plugged in', () => {
+    const values = toHomeKitValues(inputs(ChargeState.VentilationRequired, false, 0), undefined);
+    assert.equal(values.statusFault, GENERAL_FAULT);
+    assert.equal(values.vehicleConnected, D);
+  });
+
+  it('"Charging scheduled" follows Timer; an unexpected value keeps the last known value', () => {
+    assert.equal(scheduledValue(true, undefined), D);
+    assert.equal(scheduledValue(false, D), N);
+    assert.equal(scheduledValue(undefined, D), D);
+    assert.equal(scheduledValue(undefined, N), N);
+    assert.equal(scheduledValue(undefined, undefined), N);
+    const on = toHomeKitValues({ ...inputs(ChargeState.Waiting, false, 0), timerEnabled: true }, undefined);
+    assert.equal(on.scheduled, D);
+    assert.equal(toHomeKitValues({ ...inputs(ChargeState.Waiting, false, 0), timerEnabled: undefined }, on).scheduled, D);
   });
 });
 

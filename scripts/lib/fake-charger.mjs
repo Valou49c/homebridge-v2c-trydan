@@ -16,6 +16,9 @@
 //   GridPower = HousePower. direct: same states, but HousePower = house only and GridPower = house + charge
 //   (the other house formula hypothesis). No PV, no battery;
 // - ChargeEnergy (kWh) accumulates while power is delivered and resets when the vehicle is unplugged.
+//
+// Alerts (typed in the fake charger's terminal, applied from the next reading; see FAKE_CHARGER_COMMANDS):
+// SlaveError (clamp meter), Locked (charger disabled), Timer (schedule) and ChargeState 4, 5 or 6 (no power then).
 
 import { createServer } from 'node:http';
 
@@ -48,6 +51,23 @@ export function houseBaseW(elapsed) {
   return Math.round((wave + step) * 100) / 100;
 }
 
+export const FAKE_CHARGER_COMMANDS = `Commands (applied from the next reading):
+  slave <0-99>      SlaveError (clamp meter): 0 no error, 4 waiting Wi-Fi, 7 slave not found, 10 clamp not connected...
+  locked <0|1>      Locked: 1 = charger disabled
+  timer <0|1>       Timer: 1 = schedule enabled
+  state <4|5|6>     ChargeState forced to 4 (fail), 5 (ground fail) or 6 (ventilation required), at 0 W
+  state auto        back to the scenario's ChargeState
+  status            current values
+  help              this list`;
+
+/**
+ * @typedef {object} FakeAlerts
+ * @property {number} slaveError
+ * @property {0 | 1} locked
+ * @property {0 | 1} timer
+ * @property {4 | 5 | 6 | undefined} forcedState
+ */
+
 /** cycle and direct: vehicle unplugged 60 s, plugged 60 s, then charging (a pause and a resume can be sent from HomeKit) */
 export const CYCLE_UNPLUGGED_MS = 60_000;
 export const CYCLE_CONNECTED_MS = 60_000;
@@ -74,6 +94,8 @@ export class FakeCharger {
   #scenario;
   /** @type {number} */
   #startedAt;
+  /** @type {FakeAlerts} */
+  #alerts = { slaveError: 0, locked: 0, timer: 0, forcedState: undefined };
 
   /** cycle or direct */
   get #cycles() {
@@ -167,6 +189,41 @@ export class FakeCharger {
   }
 
   /**
+   * Applies one terminal command (FAKE_CHARGER_COMMANDS). Returns the answer to print.
+   *
+   * @param {string} line
+   * @returns {string}
+   */
+  command(line) {
+    const [verb, value, extra] = line.trim().split(/\s+/);
+    const a = this.#alerts;
+    const status = () => `SlaveError ${a.slaveError}, Locked ${a.locked}, Timer ${a.timer}, ChargeState ${a.forcedState ?? 'from the scenario'}`;
+    if (extra !== undefined) {
+      return `unexpected argument ${extra}; type help`;
+    }
+    if (verb === 'slave' && value !== undefined && /^\d{1,2}$/.test(value)) {
+      a.slaveError = Number(value);
+    } else if (verb === 'locked' && (value === '0' || value === '1')) {
+      a.locked = value === '1' ? 1 : 0;
+    } else if (verb === 'timer' && (value === '0' || value === '1')) {
+      a.timer = value === '1' ? 1 : 0;
+    } else if (verb === 'state' && (value === '4' || value === '5' || value === '6')) {
+      a.forcedState = /** @type {4 | 5 | 6} */ (Number(value));
+    } else if (verb === 'state' && value === 'auto') {
+      a.forcedState = undefined;
+    } else if (verb === 'status' && value === undefined) {
+      return status();
+    } else if (verb === 'help' && value === undefined) {
+      return FAKE_CHARGER_COMMANDS;
+    } else if (verb === undefined || verb === '') {
+      return '';
+    } else {
+      return `unknown command "${line.trim()}"; type help`;
+    }
+    return `ok: ${status()}`;
+  }
+
+  /**
    * RealTimeData payload at `now`.
    *
    * @param {number} now
@@ -175,29 +232,30 @@ export class FakeCharger {
   payload(now) {
     this.#advance(now);
     const s = this.#state;
-    const chargePower = this.power(now);
+    const forced = this.#alerts.forcedState;
+    const chargePower = forced === undefined ? this.power(now) : 0;
     const current = chargePower > 0 ? Math.round((chargePower / 230) * 100) / 100 : 0;
     const base = houseBaseW(now - this.#startedAt);
     const round = (/** @type {number} */ value) => Math.round(value * 100) / 100;
     const direct = this.#scenario === 'direct';
-    const house = direct ? base : round(base + this.power(now - HOUSE_LAG_MS));
+    const house = direct || forced !== undefined ? base : round(base + this.power(now - HOUSE_LAG_MS));
     const grid = direct ? round(base + chargePower) : house;
     return {
       ID: 'FAKE_CHARGER_1',
       FirmwareVersion: 'fake',
-      ChargeState: s.chargeState,
+      ChargeState: forced ?? s.chargeState,
       ReadyState: s.chargeState === 0 ? 0 : chargePower > 0 ? 0 : 1,
       ChargePower: chargePower,
       ChargeEnergy: Math.round(s.energyKWh * 100) / 100,
-      SlaveError: 0,
+      SlaveError: this.#alerts.slaveError,
       ChargeTime: Math.round(s.chargeTimeS),
       HousePower: house,
       FVPower: 0,
       BatteryPower: 0,
       GridPower: grid,
       Paused: s.paused,
-      Locked: 0,
-      Timer: 0,
+      Locked: this.#alerts.locked,
+      Timer: this.#alerts.timer,
       Intensity: s.chargeState === 2 && s.paused === 0 ? 32 : 0,
       Dynamic: 0,
       MinIntensity: 6,

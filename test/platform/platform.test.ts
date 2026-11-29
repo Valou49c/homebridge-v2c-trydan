@@ -68,9 +68,9 @@ function setup(chargers: { name: string; host: string }[], scripts: Record<strin
 const GARAGE = { name: 'Garage', host: '192.0.2.10' };
 
 describe('V2CTrydanPlatform discovery', () => {
-  it('inactive without a valid configuration: nothing started, cached accessories kept', async () => {
+  it('inactive with only invalid chargers: nothing started, cached accessories kept', async () => {
     const accessory = cached('Garage', 'DEVICE_1', { host: '192.0.2.10', name: 'Garage' });
-    const { fake, at, launch } = setup([], {}, [accessory]);
+    const { fake, at, launch } = setup([{ name: 'Garage', host: 'http://192.0.2.10' }], {}, [accessory]);
     assert.equal(fake.listeners.size, 0);
     await launch();
     assert.equal(at('warn').length, 1);

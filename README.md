@@ -1,5 +1,7 @@
 # homebridge-v2c-trydan
 
+[![verified-by-homebridge](https://img.shields.io/badge/homebridge-verified-blueviolet?color=%23491F59&style=for-the-badge&logoColor=%23FFFFFF&logo=homebridge)](https://github.com/homebridge/homebridge/wiki/Verified-Plugins)
+
 Homebridge plugin for the **V2C Trydan** EV charger. It reads the charger over the **local network** (no cloud, no
 account, no API key) and shows in the Apple Home app:
 
@@ -8,7 +10,7 @@ account, no API key) and shows in the Apple Home app:
 - optionally, with **Matter**, the **charging power and energy** (watts on the tile, the Home app's "Power" summary)
   and the house consumption without the car.
 
-> **Status: 0.5.0, the first published version.** Tested with one single-phase Trydan only (firmware 2.5.1 and
+> **Status: 0.6.0, verified by Homebridge.** Tested with one single-phase Trydan only (firmware 2.5.1 and
 > 2.5.2, V2C clamp meter, no solar installation), Homebridge 2.5 and iOS 27.2.1. Accessory names in English, French or
 > Spanish (option [`language`](#language)). Feedback from other installations is welcome (issues).
 
@@ -69,7 +71,8 @@ Through the plugin's settings form in the Homebridge UI, or in `config.json`:
       "host": "<charger-ip>",
       "enableControl": false,
       "enableEnergy": false,
-      "enableHousePower": false
+      "enableHousePower": false,
+      "showSchedule": false
     }
   ],
   "pollIntervalSeconds": 10
@@ -80,25 +83,29 @@ Through the plugin's settings form in the Homebridge UI, or in `config.json`:
 | --- | --- | --- | --- |
 | `name` | platform | `V2C Trydan` | Log prefix of the plugin. |
 | `language` | platform | `en` | Names of the accessories and services created: `en`, `fr` or `es` (see [Language](#language)). |
-| `chargers` | platform | none | One entry per charger. Without a valid entry the plugin stays inactive. |
+| `chargers` | platform | none | One entry per charger. Without a valid entry the plugin stays inactive; empty or absent, it also removes its accessories. |
 | `name` | charger | required | Name of the charger in the logs and of its HomeKit accessory. |
 | `host` | charger | required | Local IPv4 address or host name of the charger, without `http://` or port. |
 | `enableControl` | charger | `false` | Allows pausing and resuming the charge from the Home app. Off: strictly read-only. |
 | `enableEnergy` | charger | `false` | Adds the Matter accessory "Charger" (power and energy). Needs Matter on the bridge. |
 | `enableHousePower` | charger | `false` | Adds the Matter sensor "House". Needs `enableEnergy` and the V2C clamp meter. |
+| `showSchedule` | charger | `false` | Adds the read-only HomeKit sensor "Charging scheduled": the charger's schedule is enabled. |
 | `pollIntervalSeconds` | platform | `10` | Reading interval, 5 to 300 s. |
 
 Details:
 
 - **`enableControl`**: adds the outlet "Charging allowed" (and makes the Matter "Charger" an outlet). Each command
-  sends **one** write and is confirmed by reading the charger back. It is refused when the charger is offline, when a
-  command is still being applied, or within 5 s of the previous one, and the plugin never retries it. A refused
+  sends **one** write and is confirmed by reading the charger back. It is refused when the charger is offline or
+  disabled, when a command is still being applied, or within 5 s of the previous one, and the plugin never retries it. A refused
   command may be sent again by the Home app and applied once the 5 s window has passed: the 5 s rule limits the write
   rate, it does not cancel a command. Turned off, the outlet is removed.
 - **`enableEnergy`**: without Matter enabled on the bridge running the plugin, it has no effect and the plugin logs
   one info line.
 - **`enableHousePower`**: without the clamp meter, the charger's house value is zero
   or meaningless. Without `enableEnergy`, it has no effect (one info line).
+- **`showSchedule`**: detected while the schedule set in the V2C app is enabled on the charger (`Timer`). It says that
+  a schedule is on, not that a charge is about to start. Read-only: the plugin never changes the schedule. Turned off,
+  the sensor is removed.
 - A charger configured twice (same charger, two entries) is used once; the second entry is ignored with a warning.
 - Invalid values are ignored or corrected with a warning (for example `pollIntervalSeconds` outside 5 to 300, or an
   unknown `language`, which gives `en`).
@@ -112,6 +119,7 @@ Details:
 | HomeKit occupancy sensor: vehicle plugged in | Vehicle plugged in | Véhicule branché | Vehículo conectado |
 | HomeKit occupancy sensor: charging | Charging | Recharge en cours | Cargando |
 | HomeKit outlet (`enableControl`) | Charging allowed | Recharge autorisée | Carga permitida |
+| HomeKit occupancy sensor: schedule enabled (`showSchedule`) | Charging scheduled | Recharge programmée | Carga programada |
 | Matter accessory of the charge (`enableEnergy`) | Charger | Borne | Cargador |
 | Matter sensor of the house (`enableHousePower`) | House | Maison | Casa |
 
@@ -132,8 +140,16 @@ One accessory per charger, named after the charger:
 - **"Charging allowed"** (outlet, only with `enableControl`): **on** = charging allowed, **off** = charge paused. Its
   **"in use"** indicator follows "Charging". A refused or unconfirmed command
   shows "No Response" or returns to the real state.
+- **"Charging scheduled"** (occupancy sensor, only with `showSchedule`): detected while the charger's schedule is
+  enabled. Usable as an automation trigger ("when Charging scheduled stops detecting...").
 
-The three services expose a `ConfiguredName`: a name you choose in the Home app is kept across restarts. It does
+**Alerts**: "Vehicle plugged in" and "Charging" report a **fault** (`StatusFault`; how the Home app shows it was not observed) while
+the charger reports a fault (state F, code 4: system fail or leak; state E, code 5: ground fail; state D, code 6:
+ventilation required, the vehicle still counting as plugged in) or while it is **disabled** (`Locked`, set in the V2C
+app). While it is disabled, pause and resume are refused. Each case logs one warning when it appears and one line when
+it ends, never a line per reading.
+
+The services expose a `ConfiguredName`: a name you choose in the Home app is kept across restarts. It does
 **not** rename a service the Home app already shows under another name (for example an outlet first added by 0.0.1
 and still displayed under the accessory's name): rename it once by hand; that name is then kept.
 
@@ -164,6 +180,10 @@ of the bridge (not the HomeKit code) and fed by the same reading (no extra reque
   `houseWh` is kept as it was (turned on again, "House" resumes from it).
 - **Charger offline**: the accessories show "No Response" and the powers "no measurement", 30 s after the last
   reading.
+- **Clamp meter error** (`SlaveError` other than `0`, for example `07` slave not found or `10` clamp not connected):
+  "House" shows "No Response" and counts no energy until the clamp is back (its value cannot be trusted meanwhile);
+  "Charger" is not affected. The log shows one warning (for `04` waiting Wi-Fi and `05` waiting communication, only
+  after 60 s, as when the charger starts) and one line when it is back; without `enableHousePower`, at debug level only.
 - Changing `enableControl` replaces "Charger" (outlet or sensor: a new accessory to place again, energy kept); turning
   `enableHousePower` off removes "House" (turned on again, it is a new accessory, energy kept).
 
@@ -233,13 +253,19 @@ of the bridge (not the HomeKit code) and fed by the same reading (no extra reque
 port); otherwise the log says `No valid charger configured`. Check that the charger answers
 `http://<charger-ip>/RealTimeData` from the Homebridge machine.
 
+**To remove the plugin's accessories** (for example the tiles of a charger you no longer use): remove the charger
+from `chargers`. When the list is **empty** (or absent), the plugin removes all its HomeKit and Matter accessories at
+the next start and logs `No charger configured: N cached accessories removed`; the energy totals in `energy.json` are
+kept. When the list still holds entries that are **all invalid** (a typing error), nothing is removed and the log says
+`Cached accessories are kept; to remove them, empty the chargers list`.
+
 **"No Response" in the Home app.** The charger has not been read for 3 polling intervals: it is off, its address
 changed (reserve it in the router), or the network is down. The log shows `charger unreachable, now offline` and
 `charger back online`, and after 30 min without an answer one `no answer for 30 min at the configured address` line
 per outage. The Home app may keep showing the last state until it is relaunched.
 
-**A pause or resume is refused.** The log says why: charger offline, no recent reading, a previous command still
-being applied, or less than 5 s since the previous command. The plugin never retries on its own.
+**A pause or resume is refused.** The log says why: charger offline, no recent reading, charger disabled (enable it
+in the V2C app), a previous command still being applied, or less than 5 s since the previous command. The plugin never retries on its own.
 
 **No Matter accessory.** Check that Matter is enabled on the bridge or child bridge running the plugin (Homebridge
 2.5.0 or later) and that `enableEnergy` is on; the log says so in one info line otherwise. Then pair that Matter
@@ -342,3 +368,5 @@ Homebridge instance is described in `scripts/README.md`; publishing is described
 ## License
 
 [Apache-2.0](LICENSE)
+
+This is an independent community project. It is not affiliated with or endorsed by V2C. V2C and Trydan are trademarks of their owner.

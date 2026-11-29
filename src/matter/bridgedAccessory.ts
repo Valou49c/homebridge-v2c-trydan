@@ -73,6 +73,7 @@ export abstract class BridgedAccessory {
   #shownReachable = true;
   #energyPushedAt: number | undefined;
   #errorLogged = false;
+  #unavailableReason = 'no fresh reading';
 
   protected constructor(options: BridgedAccessoryOptions) {
     this.bridged = options;
@@ -112,9 +113,13 @@ export abstract class BridgedAccessory {
     this.#state = { ...this.#state, energyMwh: Math.max(this.#state.energyMwh, Math.round(energyWh * 1000)) };
   }
 
-  /** Offline or stale cache: no measurement, and "No Response" in the Home app. */
-  setUnavailable(): void {
+  /**
+   * Offline, stale cache, or (house sensor) clamp meter error: no measurement, and "No Response" in the Home app.
+   * `reason` is only for the debug line.
+   */
+  setUnavailable(reason = 'no fresh reading'): void {
     this.#state = { ...this.#state, power: NO_MEASUREMENT, reachable: false };
+    this.#unavailableReason = reason;
     this.pushAll();
   }
 
@@ -143,7 +148,7 @@ export abstract class BridgedAccessory {
     if (reachable !== this.#shownReachable) {
       this.#shownReachable = reachable;
       this.#push(REACHABILITY_CLUSTER, { reachable });
-      log.debug(`${chargerName}: Matter "${displayName}" ${reachable ? 'reachable again' : 'unreachable (no fresh reading)'}`);
+      log.debug(`${chargerName}: Matter "${displayName}" ${reachable ? 'reachable again' : `unreachable (${this.#unavailableReason})`}`);
     }
     if (onOff !== undefined && onOff !== this.#shownOnOff && this.canPushOnOff()) {
       this.#shownOnOff = onOff;

@@ -1,7 +1,8 @@
 // Pause/resume flow of one controllable charger (ADR 0002). Only HomeKit onSet calls it:
 // never polling, startup, cache restoration nor configuration changes.
 //
-// 1. Refuse when offline, stale, busy (write or its verification in progress) or < 5 s after the last write.
+// 1. Refuse when offline, stale, busy (write or its verification in progress), the charger disabled (Locked 1: the
+//    effect of a Paused write then was never tested) or < 5 s after the last write.
 // 2. Same value as the cache: nothing is sent.
 // 3. One write; onSet waits for its answer only. Error: refused, nothing retried.
 // 4. Background read-back (immediate, then up to 3 reads 2 s apart). Confirmed: cache and HomeKit
@@ -26,12 +27,13 @@ export const HOMEKIT_SOURCE: CommandSource = Object.freeze({ origin: 'HomeKit', 
 /** A command not confirmed (or whose write failed) may still be applied late by the charger: window to recognize it */
 export const LATE_APPLICATION_WINDOW_MS = 60_000;
 
-export type ControlRefusalReason = 'OFFLINE' | 'STALE' | 'BUSY' | 'RATE_LIMITED' | 'WRITE_FAILED';
+export type ControlRefusalReason = 'OFFLINE' | 'STALE' | 'BUSY' | 'DISABLED' | 'RATE_LIMITED' | 'WRITE_FAILED';
 
 const REFUSAL_TEXT: Record<Exclude<ControlRefusalReason, 'WRITE_FAILED'>, string> = {
   OFFLINE: 'charger offline',
   STALE: 'no recent reading',
   BUSY: 'a previous command is still being applied',
+  DISABLED: 'charger disabled',
   RATE_LIMITED: `less than ${MIN_WRITE_INTERVAL_MS / 1000} s since the previous command`,
 };
 
@@ -204,6 +206,9 @@ export class PauseController {
     }
     if (!poller.isFresh()) {
       return 'STALE';
+    }
+    if (poller.lastReading?.state.disabled === true) {
+      return 'DISABLED';
     }
     if (poller.lastReading?.state.paused === paused) {
       return 'NONE';

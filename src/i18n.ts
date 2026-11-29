@@ -13,6 +13,8 @@ export interface Names {
   charging: string;
   /** HomeKit Outlet (enableControl): on = charging allowed, off = paused */
   control: string;
+  /** HomeKit OccupancySensor (showSchedule): the charger's schedule (Timer) is enabled */
+  schedule: string;
   /** Matter accessory of the charge (outlet with enableControl, sensor otherwise) */
   charger: string;
   /** Matter sensor of the house without the car (enableHousePower) */
@@ -22,13 +24,16 @@ export interface Names {
 /** Every language must define every name (checked by the compiler and by a test). */
 export const NAMES: Readonly<Record<Language, Readonly<Names>>> = Object.freeze({
   en: Object.freeze({
-    plugged: 'Vehicle plugged in', charging: 'Charging', control: 'Charging allowed', charger: 'Charger', house: 'House',
+    plugged: 'Vehicle plugged in', charging: 'Charging', control: 'Charging allowed', schedule: 'Charging scheduled',
+    charger: 'Charger', house: 'House',
   }),
   fr: Object.freeze({
-    plugged: 'Véhicule branché', charging: 'Recharge en cours', control: 'Recharge autorisée', charger: 'Borne', house: 'Maison',
+    plugged: 'Véhicule branché', charging: 'Recharge en cours', control: 'Recharge autorisée', schedule: 'Recharge programmée',
+    charger: 'Borne', house: 'Maison',
   }),
   es: Object.freeze({
-    plugged: 'Vehículo conectado', charging: 'Cargando', control: 'Carga permitida', charger: 'Cargador', house: 'Casa',
+    plugged: 'Vehículo conectado', charging: 'Cargando', control: 'Carga permitida', schedule: 'Carga programada',
+    charger: 'Cargador', house: 'Casa',
   }),
 } satisfies Record<Language, Names>);
 

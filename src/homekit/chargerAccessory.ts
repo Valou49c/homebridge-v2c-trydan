@@ -1,5 +1,6 @@
-// HomeKit accessory of one charger: two read-only occupancy sensors and, only when enableControl
-// is on, an Outlet "Charging allowed" (On = not paused) whose onSet goes through the pause controller.
+// HomeKit accessory of one charger: two read-only occupancy sensors, a third one "Charging scheduled" only with
+// showSchedule (read-only, the charger's Timer) and, only when enableControl is on, an Outlet "Charging allowed"
+// (On = not paused) whose onSet goes through the pause controller.
 // onGet handlers read the poller cache only, never the network. Service names come from the language
 // option (src/i18n.ts) only for services created now: a cached service keeps its name.
 
@@ -19,6 +20,7 @@ export const MODEL = 'Trydan';
 export const PLUGGED_SUBTYPE = 'plugged';
 export const CHARGING_SUBTYPE = 'charging';
 export const CONTROL_SUBTYPE = 'charge-control';
+export const SCHEDULE_SUBTYPE = 'schedule';
 
 type Hap = API['hap'];
 
@@ -41,18 +43,25 @@ export interface ChargerAccessoryOptions {
   trace?: TraceOptions;
   /** Names of the services created now (default: English); cached services keep theirs */
   names?: Readonly<Names>;
+  /** showSchedule: adds the sensor "Charging scheduled"; off, it is removed if cached */
+  showSchedule?: boolean;
 }
 
 export class ChargerAccessory implements OutletDisplay {
   readonly accessory: PlatformAccessory;
   /** True when a cached Outlet was removed because enableControl is off */
   readonly removedOutlet: boolean;
+  /** True when a cached "Charging scheduled" sensor was removed because showSchedule is off */
+  readonly removedSchedule: boolean;
+  /** Name of the schedule sensor as created, restored or removed (logs) */
+  readonly scheduleName: string;
   readonly #hap: Hap;
   readonly #isFresh: () => boolean;
   readonly #trace: TraceOptions | undefined;
   readonly #plugged: Service;
   readonly #charging: Service;
   readonly #outlet: Service | undefined;
+  readonly #schedule: Service | undefined;
   /** Name of the Outlet as created, restored or removed (logs) */
   readonly outletName: string;
   #values: HomeKitValues | undefined;
@@ -81,6 +90,20 @@ export class ChargerAccessory implements OutletDisplay {
     this.#plugged = this.#sensor(PLUGGED_SUBTYPE, names.plugged, (values) => values.vehicleConnected);
     this.#charging = this.#sensor(CHARGING_SUBTYPE, names.charging, (values) => values.charging);
 
+    const existingSchedule = this.accessory.getServiceById(S.OccupancySensor, SCHEDULE_SUBTYPE);
+    if (options.showSchedule === true) {
+      this.removedSchedule = false;
+      this.#schedule = this.#sensor(SCHEDULE_SUBTYPE, names.schedule, (values) => values.scheduled, false);
+      this.scheduleName = this.#nameOf(this.#schedule, names.schedule);
+    } else {
+      this.#schedule = undefined;
+      this.removedSchedule = existingSchedule !== undefined;
+      this.scheduleName = existingSchedule === undefined ? names.schedule : this.#nameOf(existingSchedule, names.schedule);
+      if (existingSchedule !== undefined) {
+        this.accessory.removeService(existingSchedule);
+      }
+    }
+
     const existingOutlet = this.accessory.getServiceById(S.Outlet, CONTROL_SUBTYPE);
     if (options.control === undefined) {
       this.#outlet = undefined;
@@ -108,6 +131,9 @@ export class ChargerAccessory implements OutletDisplay {
     this.#push(this.#charging, C.OccupancyDetected, previous?.charging, next.charging);
     this.#push(this.#plugged, C.StatusFault, previous?.statusFault, next.statusFault);
     this.#push(this.#charging, C.StatusFault, previous?.statusFault, next.statusFault);
+    if (this.#schedule !== undefined) {
+      this.#push(this.#schedule, C.OccupancyDetected, previous?.scheduled, next.scheduled);
+    }
 
     if (this.#outlet !== undefined) {
       const inUse = outletInUseValue(reading.state);
@@ -147,6 +173,10 @@ export class ChargerAccessory implements OutletDisplay {
 
   get hasOutlet(): boolean {
     return this.#outlet !== undefined;
+  }
+
+  get hasSchedule(): boolean {
+    return this.#schedule !== undefined;
   }
 
   #setupOutlet(outlet: Service, control: ChargeControl): void {
@@ -190,12 +220,15 @@ export class ChargerAccessory implements OutletDisplay {
     }
   }
 
-  #sensor(subtype: string, name: string, pick: (values: HomeKitValues) => CharacteristicValue): Service {
+  /** `fault`: the sensor exposes StatusFault (the two charge sensors; not the schedule sensor) */
+  #sensor(subtype: string, name: string, pick: (values: HomeKitValues) => CharacteristicValue, fault = true): Service {
     const { Service: S, Characteristic: C } = this.#hap;
     const service = this.accessory.getServiceById(S.OccupancySensor, subtype) ?? this.accessory.addService(S.OccupancySensor, name, subtype);
     this.#ensureConfiguredName(service, name);
     service.getCharacteristic(C.OccupancyDetected).onGet(() => pick(this.#current()));
-    service.getCharacteristic(C.StatusFault).onGet(() => this.#current().statusFault);
+    if (fault) {
+      service.getCharacteristic(C.StatusFault).onGet(() => this.#current().statusFault);
+    }
     return service;
   }
 

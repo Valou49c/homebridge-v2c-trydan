@@ -24,7 +24,7 @@ new value confirms it.
    OnOff handlers of the Matter outlet "Charger", which call the same controller ([ADR 0003](0003-energy-over-matter.md)).
    Never polling, startup, cache restoration or configuration changes.
 4. **Refusals** ("No Response"): charger offline, stale cache, a command already being applied (write or its
-   verification), or less than 5 s since the previous write. Same value as the cache: nothing sent. With HomeKit a
+   verification), the charger disabled (`Locked` 1, since 0.6.0), or less than 5 s since the previous write. Same value as the cache: nothing sent. With HomeKit a
    refusal does **not** cancel the request: the Home app sends a refused request again and the first one accepted
    is applied. The 5 s rule limits the write rate; it is not a protection against an accidental tap.
 5. **Read-back verification**: after a 2xx, `RealTimeData` is read immediately, then up to 3 times 2 s apart, until
@@ -37,6 +37,18 @@ new value confirms it.
 8. **Real writes during development are supervised**: each test write on a real charger is prepared (endpoint,
    value, expected effect, risks, return to the previous state, verification), done after reading the current state,
    and authorized for one test only.
+
+## Disabled charger (0.6.0)
+
+- While the charger reports `Locked` 1 (disabled), pause and resume are refused ("charger disabled"), from HomeKit and
+  from Matter: the effect of a `Paused` write on a disabled charger was never tested. Nothing is sent. One write
+  fewer, no new write.
+- The HomeKit outlet has no fault indicator: the refusal ("No Response") and a warning in the log are what the user
+  sees; the two occupancy sensors show a fault (`StatusFault`) while the charger is disabled. With HomeKit, the Home
+  app sends a refused command again for a few seconds, so a command sent just before the charger is enabled again
+  may still be applied.
+- To revisit if a later version lets the Home app lock the charger: a charger locked on purpose should then no
+  longer show a fault.
 
 ## Alternatives considered
 

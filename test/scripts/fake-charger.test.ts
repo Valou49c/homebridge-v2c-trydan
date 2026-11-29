@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 
 import {
-  CYCLE_CONNECTED_MS, CYCLE_UNPLUGGED_MS, FakeCharger, HOUSE_LAG_MS, HOUSE_MAX_W, HOUSE_MIN_W, HOUSE_STEP_W, LISTEN_HOST, MAX_POWER_W,
+  CYCLE_CONNECTED_MS, CYCLE_UNPLUGGED_MS, FAKE_CHARGER_COMMANDS, FakeCharger, HOUSE_LAG_MS, HOUSE_MAX_W, HOUSE_MIN_W, HOUSE_STEP_W, LISTEN_HOST, MAX_POWER_W,
   PAUSE_LAG_MS, RAMP_MS, RESUME_DELAY_MS, houseBaseW, parseArgs, startFakeCharger,
 } from '../../scripts/lib/fake-charger.mjs';
 import { housePowerW } from '../../src/energy/housePower.js';
@@ -18,6 +18,45 @@ after(async () => {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+describe('scripts/lib/fake-charger.mjs: alerts typed in its terminal', () => {
+  it('SlaveError, Locked, Timer and ChargeState 4, 5, 6 from the next reading; parsed without warnings', () => {
+    const charger = new FakeCharger('charging', 0);
+    const before = parseRealTimeData(charger.payload(0)).state;
+    assert.deepEqual([before.slaveError?.code, before.disabled, before.timerEnabled], [0, false, false]);
+    for (const line of ['slave 7', 'locked 1', 'timer 1', 'state 6']) {
+      assert.match(charger.command(line), /^ok: /, line);
+    }
+    const reading = parseRealTimeData(charger.payload(1000));
+    assert.deepEqual(reading.warnings, []);
+    assert.deepEqual([reading.state.slaveError, reading.state.disabled, reading.state.timerEnabled],
+      [{ code: 7, label: 'Slave not found' }, true, true]);
+    assert.equal(reading.state.chargeState, ChargeState.VentilationRequired);
+    assert.equal(reading.state.chargePowerW, 0, 'no power in a forced fault state');
+    for (const [code, state] of [['4', ChargeState.Fault], ['5', ChargeState.Error]] as const) {
+      charger.command(`state ${code}`);
+      assert.equal(parseRealTimeData(charger.payload(2000)).state.chargeState, state);
+    }
+    charger.command('state auto');
+    charger.command('slave 0');
+    charger.command('locked 0');
+    const back = parseRealTimeData(charger.payload(3000)).state;
+    assert.equal(back.chargeState, ChargeState.Charging);
+    assert.equal(back.chargePowerW, MAX_POWER_W);
+    assert.deepEqual([back.slaveError?.code, back.disabled, back.timerEnabled], [0, false, true]);
+    assert.equal(charger.command('status'), 'SlaveError 0, Locked 0, Timer 1, ChargeState from the scenario');
+  });
+
+  it('anything else is refused and changes nothing', () => {
+    const charger = new FakeCharger('idle', 0);
+    for (const line of ['slave', 'slave -1', 'slave 100', 'slave x', 'locked 2', 'timer yes', 'state 2', 'state 3', 'locked 1 2', 'write Paused=1', 'rm']) {
+      assert.match(charger.command(line), /^(unknown command|unexpected argument)/, line);
+    }
+    assert.equal(charger.command(''), '');
+    assert.equal(charger.command('help'), FAKE_CHARGER_COMMANDS);
+    assert.equal(charger.command('status'), 'SlaveError 0, Locked 0, Timer 0, ChargeState from the scenario');
+  });
 });
 
 describe('scripts/lib/fake-charger.mjs: simulation', () => {
