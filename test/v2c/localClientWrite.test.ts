@@ -20,10 +20,12 @@ function writer(respond: () => Response | Promise<Response>, calls: Call[] = [],
 }
 
 describe('LocalV2cClient.setPaused', () => {
-  it('the allowlist is exactly { Paused: [0, 1] }, frozen', () => {
-    assert.deepEqual(WRITE_ALLOWLIST, { Paused: [0, 1] });
+  it('the allowlist is exactly { Paused: [0, 1], Locked: [0, 1], Timer: [0, 1] }, frozen', () => {
+    assert.deepEqual(WRITE_ALLOWLIST, { Paused: [0, 1], Locked: [0, 1], Timer: [0, 1] });
     assert.ok(Object.isFrozen(WRITE_ALLOWLIST));
-    assert.ok(Object.isFrozen(WRITE_ALLOWLIST.Paused));
+    for (const values of Object.values(WRITE_ALLOWLIST)) {
+      assert.ok(Object.isFrozen(values));
+    }
     assert.throws(() => {
       (WRITE_ALLOWLIST as Record<string, unknown>).Intensity = [6, 32];
     }, TypeError);
@@ -106,11 +108,13 @@ describe('LocalV2cClient.setPaused', () => {
   it('no keyword or value outside the allowlist can be sent through the public API', async () => {
     const calls: Call[] = [];
     const client = writer(() => new Response(''), calls);
-    for (const value of [1, 0, 'true', null, undefined, {}, 'Intensity=32']) {
-      await assert.rejects((client.setPaused as (value: unknown) => Promise<unknown>)(value), TypeError);
+    for (const method of [client.setPaused, client.setLocked, client.setTimer]) {
+      for (const value of [1, 0, 2, -1, Number.NaN, 'true', '1', null, undefined, {}, 'Intensity=32']) {
+        await assert.rejects((method.bind(client) as (value: unknown) => Promise<unknown>)(value), TypeError);
+      }
     }
     const publicMethods = Object.getOwnPropertyNames(LocalV2cClient.prototype).filter((name) => name !== 'constructor').sort();
-    assert.deepEqual(publicMethods, ['getRealTimeData', 'setPaused']);
+    assert.deepEqual(publicMethods, ['getRealTimeData', 'setLocked', 'setPaused', 'setTimer']);
     assert.deepEqual(calls, []);
   });
 
@@ -132,5 +136,43 @@ describe('LocalV2cClient.setPaused', () => {
     assert.equal(fresh.state.chargeState, 'Charging');
     release(new Response(fixtureBody(LOCAL_RESPONSES.realtimeCharging)));
     await shared;
+  });
+});
+
+describe('LocalV2cClient.setLocked and setTimer (supervised real test only, ADR 0004)', () => {
+  it('build exactly http://<host>/write/Locked=1|0 and /write/Timer=1|0, GET, redirect error, no body', async () => {
+    const calls: Call[] = [];
+    const client = writer(() => new Response('"OK"', { status: 200 }), calls);
+    await client.setLocked(true);
+    await client.setLocked(false);
+    await client.setTimer(true);
+    await client.setTimer(false);
+    assert.deepEqual(calls.map((call) => call.url), [
+      'http://192.0.2.10/write/Locked=1',
+      'http://192.0.2.10/write/Locked=0',
+      'http://192.0.2.10/write/Timer=1',
+      'http://192.0.2.10/write/Timer=0',
+    ]);
+    for (const call of calls) {
+      assert.equal(call.init.method, 'GET');
+      assert.equal(call.init.redirect, 'error');
+      assert.equal(call.init.body, undefined);
+    }
+  });
+
+  it('refused without allowWrites: no request', async () => {
+    const calls: Call[] = [];
+    const readOnly = writer(() => new Response(''), calls, { allowWrites: false });
+    await assert.rejects(readOnly.setLocked(true), WriteDisabledError);
+    await assert.rejects(readOnly.setTimer(false), WriteDisabledError);
+    assert.deepEqual(calls, []);
+  });
+
+  it('HTTP error -> HttpStatusError, sent once (no retry)', async () => {
+    const calls: Call[] = [];
+    const client = writer(() => new Response('no', { status: 500 }), calls);
+    await assert.rejects(client.setLocked(true), (error: unknown) => error instanceof HttpStatusError && error.status === 500);
+    await assert.rejects(client.setTimer(true), HttpStatusError);
+    assert.equal(calls.length, 2);
   });
 });

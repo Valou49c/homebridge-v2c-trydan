@@ -18,7 +18,7 @@ describe('i18n: names of the accessories and services', () => {
 
   it('every language names every role, with a usable HomeKit and Matter name', () => {
     const keys = Object.keys(NAMES.en).sort();
-    assert.deepEqual(keys, ['charger', 'charging', 'control', 'house', 'plugged', 'schedule']);
+    assert.deepEqual(keys, ['chargeNow', 'charger', 'charging', 'control', 'house', 'lock', 'plugged', 'schedule']);
     for (const language of LANGUAGES) {
       const names = namesFor(language);
       assert.deepEqual(Object.keys(names).sort(), keys, language);
@@ -33,14 +33,16 @@ describe('i18n: names of the accessories and services', () => {
 
   it('the agreed names', () => {
     assert.deepEqual(NAMES.en, {
-      plugged: 'Vehicle plugged in', charging: 'Charging', control: 'Charging allowed', schedule: 'Charging scheduled', charger: 'Charger', house: 'House',
+      plugged: 'Vehicle plugged in', charging: 'Charging', control: 'Charging allowed', schedule: 'Charging scheduled', lock: 'Charger lock',
+      chargeNow: 'Charge now', charger: 'Charger', house: 'House',
     });
     assert.deepEqual(NAMES.fr, {
-      plugged: 'Véhicule branché', charging: 'Recharge en cours', control: 'Recharge autorisée', schedule: 'Recharge programmée', charger: 'Borne',
-      house: 'Maison',
+      plugged: 'Véhicule branché', charging: 'Recharge en cours', control: 'Recharge autorisée', schedule: 'Recharge programmée',
+      lock: 'Verrou de la borne', chargeNow: 'Charge immédiate', charger: 'Borne', house: 'Maison',
     });
     assert.deepEqual(NAMES.es, {
-      plugged: 'Vehículo conectado', charging: 'Cargando', control: 'Carga permitida', schedule: 'Carga programada', charger: 'Cargador', house: 'Casa',
+      plugged: 'Vehículo conectado', charging: 'Cargando', control: 'Carga permitida', schedule: 'Carga programada', lock: 'Bloqueo del cargador',
+      chargeNow: 'Cargar ahora', charger: 'Cargador', house: 'Casa',
     });
     assert.ok(Object.isFrozen(NAMES) && Object.isFrozen(NAMES.fr));
   });

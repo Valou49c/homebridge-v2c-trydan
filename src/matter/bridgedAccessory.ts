@@ -48,6 +48,11 @@ export interface BridgedAccessoryOptions {
   log: AccessoryLogger;
   /** Monotonic clock (ms) */
   now: () => number;
+  /**
+   * False for an accessory without power and energy measurement (the lock and Charge now tiles): those clusters
+   * are never pushed. Default: true.
+   */
+  measuring?: boolean;
 }
 
 export interface BridgedState {
@@ -154,6 +159,9 @@ export abstract class BridgedAccessory {
       this.#shownOnOff = onOff;
       this.#push('onOff', { onOff });
     }
+    if (this.bridged.measuring === false) {
+      return;
+    }
     const shown = this.#shownPower;
     if (shown === undefined || shown.activePower !== power.activePower || shown.voltage !== power.voltage || shown.activeCurrent !== power.activeCurrent) {
       this.#shownPower = power;
@@ -165,6 +173,13 @@ export abstract class BridgedAccessory {
       this.#shownEnergyMwh = energyMwh;
       this.#energyPushedAt = now;
       this.#push('electricalEnergyMeasurement', { cumulativeEnergyImported: { energy: energyMwh } });
+    }
+  }
+
+  /** Pushes attributes of another cluster (the DoorLock state), with the same failure logging. */
+  protected pushCluster(cluster: string, attributes: Record<string, unknown>): void {
+    if (this.#registered) {
+      this.#push(cluster, attributes);
     }
   }
 

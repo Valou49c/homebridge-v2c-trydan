@@ -5,8 +5,9 @@ import assert from 'node:assert/strict';
 
 import type { PlatformConfig } from 'homebridge';
 
-import { CONTROL_SUBTYPE, SCHEDULE_SUBTYPE } from '../../src/homekit/chargerAccessory.js';
-import { V2CTrydanPlatform } from '../../src/platform.js';
+import { CHARGE_NOW_SUBTYPE, CHARGING_SUBTYPE, CONTROL_SUBTYPE, LOCK_SUBTYPE, SCHEDULE_SUBTYPE } from '../../src/homekit/chargerAccessory.js';
+import { V2CTrydanPlatform, commandsOf } from '../../src/platform.js';
+import { parseConfig } from '../../src/config.js';
 import { PLATFORM_NAME } from '../../src/settings.js';
 import { uuidSeed } from '../../src/v2c/identity.js';
 import { FakePlatformAccessory, asPlatformAccessory, createApi, createLog, hap, readCharacteristic, writeCharacteristic } from '../helpers/homebridge.js';
@@ -15,13 +16,13 @@ import { FakeCharger, FakeClock } from '../helpers/scheduler.js';
 const C = hap.Characteristic;
 const S = hap.Service;
 
-function setup(enableControl: boolean | undefined, cache: FakePlatformAccessory[] = []) {
+function setup(enableControl: boolean | undefined, cache: FakePlatformAccessory[] = [], extra: Record<string, unknown> = {}) {
   const fake = createApi();
   const { log, at, entries } = createLog();
   const clock = new FakeClock();
   const charger = new FakeCharger();
   const created: { host: string; allowWrites: boolean }[] = [];
-  const entry: Record<string, unknown> = { name: 'Garage', host: '192.0.2.10' };
+  const entry: Record<string, unknown> = { name: 'Garage', host: '192.0.2.10', ...extra };
   if (enableControl !== undefined) {
     entry.enableControl = enableControl;
   }
@@ -71,6 +72,33 @@ describe('V2CTrydanPlatform with enableControl off (default)', () => {
   });
 });
 
+describe('V2CTrydanPlatform: write-capable client and enabled commands per option (ADR 0004)', () => {
+  it('commandsOf: one command per option, nothing by default', () => {
+    const of = (entry: Record<string, unknown>) => {
+      const charger = parseConfig({ chargers: [{ name: 'Garage', host: '192.0.2.10', ...entry }] }).config.chargers[0];
+      assert.ok(charger);
+      return [...commandsOf(charger)];
+    };
+    assert.deepEqual(of({}), []);
+    assert.deepEqual(of({ enableControl: true }), ['pause']);
+    assert.deepEqual(of({ enableLockControl: true }), ['lock']);
+    assert.deepEqual(of({ enableScheduleControl: true }), ['chargeNow']);
+    assert.deepEqual(of({ enableControl: true, enableLockControl: true, enableScheduleControl: true }), ['pause', 'lock', 'chargeNow']);
+  });
+
+  for (const option of ['enableLockControl', 'enableScheduleControl']) {
+    it(`${option} alone: write-capable client, no pause outlet, never a write without a command`, async () => {
+      const { charger, created, clock, launch, outlet, at } = setup(undefined, [], { [option]: true });
+      await launch();
+      await clock.advance(600_000);
+      assert.deepEqual(created, [{ host: '192.0.2.10', allowWrites: true }]);
+      assert.equal(outlet(), undefined);
+      assert.deepEqual(charger.sent, []);
+      assert.ok(at('info').some((line) => line.includes(`${option === 'enableLockControl' ? 'lock' : 'Charge now'} control enabled for 1`)));
+    });
+  }
+});
+
 describe('V2CTrydanPlatform with enableControl on', () => {
   it('write-capable client, outlet exposed, but polling, startup and restore never write', async () => {
     const cached = new FakePlatformAccessory('Garage', hap.uuid.generate(uuidSeed('DEVICE_1')));
@@ -117,15 +145,28 @@ describe('V2CTrydanPlatform with enableControl on', () => {
     assert.deepEqual(charger.writes, [true]);
   });
 
-  it('refused when the charger is offline: No Response, nothing sent', async () => {
-    const { charger, clock, launch, outlet } = setup(true);
+  it('reads failing for 60 s: the reading is fresh, the command is written (ADR 0005)', async () => {
+    const { charger, clock, launch, outlet, at } = setup(true);
     await launch();
     const service = outlet();
     assert.ok(service);
     charger.offline = true;
-    await clock.advance(10_000);
+    await clock.advance(60_000);
+    await writeCharacteristic(service, C.On, false);
+    assert.deepEqual(charger.writes, [true]);
+    assert.ok(at('info').includes('Garage: pause requested by HomeKit'));
+  });
+
+  it('refused when the charger is offline (no reading for more than 90 s): No Response, nothing sent', async () => {
+    const { charger, clock, launch, outlet, at } = setup(true);
+    await launch();
+    const service = outlet();
+    assert.ok(service);
+    charger.offline = true;
+    await clock.advance(91_000);
     await assert.rejects(writeCharacteristic(service, C.On, false), (error) => error === hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
     assert.deepEqual(charger.writes, []);
+    assert.ok(at('warn').includes('Garage: pause requested by HomeKit refused (charger offline)'));
   });
 
   it('logs never contain the charger ID; the host only at debug level', async () => {
@@ -261,5 +302,96 @@ describe('V2CTrydanPlatform with showSchedule', () => {
     assert.ok(at('info').includes('Garage: "Recharge programmée" removed (showSchedule is off)'));
     assert.deepEqual(fake.unregistered, []);
     assert.ok(fake.updated.includes(cached));
+  });
+});
+
+describe('V2CTrydanPlatform: "Charger lock" and "Charge now" over HAP (ADR 0004)', () => {
+  const tiles = (fake: ReturnType<typeof createApi>) => ({
+    lock: fake.registered[0]?.getServiceById(S.LockMechanism, LOCK_SUBTYPE),
+    chargeNow: fake.registered[0]?.getServiceById(S.Switch, CHARGE_NOW_SUBTYPE),
+    charging: fake.registered[0]?.getServiceById(S.OccupancySensor, CHARGING_SUBTYPE),
+  });
+
+  it('lock: SECURED -> one Locked=1 write, confirmed, SECURED shown, no fault on the sensors, info lines', async () => {
+    const { fake, charger, clock, launch, at } = setup(undefined, [], { enableLockControl: true });
+    await launch();
+    const { lock, charging } = tiles(fake);
+    assert.ok(lock && charging);
+    assert.equal(await readCharacteristic(lock, C.LockCurrentState), C.LockCurrentState.UNSECURED);
+    await writeCharacteristic(lock, C.LockTargetState, C.LockTargetState.SECURED);
+    await clock.advance(2000);
+    assert.deepEqual(charger.sent, ['Locked=1']);
+    assert.equal(await readCharacteristic(lock, C.LockCurrentState), C.LockCurrentState.SECURED);
+    assert.equal(await readCharacteristic(charging, C.StatusFault), 0, 'a voluntary lock is no fault');
+    assert.ok(at('info').includes('Garage: lock requested by HomeKit'));
+    assert.ok(at('info').includes('Garage: lock confirmed'));
+    await clock.advance(10_000);
+    assert.ok(at('info').includes('Garage: charger locked (Locked)'));
+    assert.ok(!at('warn').some((line) => line.includes('Locked')));
+    await clock.advance(600_000);
+    assert.deepEqual(charger.sent, ['Locked=1'], 'never retried, never written by polling');
+  });
+
+  it('without enableLockControl: a lock made elsewhere still shows the fault and the warning (0.6.0)', async () => {
+    const { fake, charger, clock, launch, at } = setup(true);
+    charger.locked = 1;
+    await launch();
+    await clock.advance(10_000);
+    const { lock, charging } = tiles(fake);
+    assert.equal(lock, undefined);
+    assert.ok(charging);
+    assert.equal(await readCharacteristic(charging, C.StatusFault), 1);
+    assert.ok(at('warn').includes('Garage: charger disabled (Locked); pause and resume commands are refused'));
+  });
+
+  it('Charge now: on -> one Timer=0 write; a change made elsewhere is followed without any write', async () => {
+    const { fake, charger, clock, launch } = setup(undefined, [], { enableScheduleControl: true });
+    await launch();
+    const { chargeNow } = tiles(fake);
+    assert.ok(chargeNow);
+    assert.equal(await readCharacteristic(chargeNow, C.On), false, 'Timer 1: waiting for the schedule');
+    await writeCharacteristic(chargeNow, C.On, true);
+    await clock.advance(2000);
+    assert.deepEqual(charger.sent, ['Timer=0']);
+    assert.equal(await readCharacteristic(chargeNow, C.On), true);
+    // The V2C app stops a forced charge: Timer 1 and Paused 1 (observed 2026-11-29)
+    charger.timer = 1;
+    charger.paused = 1;
+    await clock.advance(10_000);
+    assert.equal(await readCharacteristic(chargeNow, C.On), false);
+    assert.equal(chargeNow.getCharacteristic(C.On).value, false, 'pushed to HomeKit');
+    // A forced charge from the V2C app sets Timer 0
+    charger.timer = 0;
+    await clock.advance(10_000);
+    assert.equal(chargeNow.getCharacteristic(C.On).value, true);
+    assert.deepEqual(charger.sent, ['Timer=0'], 'no write for a change made elsewhere');
+  });
+
+  it('Charge now refused while the charger is locked (DISABLED): No Response, nothing sent', async () => {
+    const { fake, charger, clock, launch, at } = setup(undefined, [], { enableScheduleControl: true, enableLockControl: true });
+    charger.locked = 1;
+    await launch();
+    await clock.advance(10_000);
+    const { chargeNow } = tiles(fake);
+    assert.ok(chargeNow);
+    await assert.rejects(writeCharacteristic(chargeNow, C.On, true));
+    assert.deepEqual(charger.sent, []);
+    assert.ok(at('warn').includes('Garage: Charge now on requested by HomeKit refused (charger disabled)'));
+  });
+
+  it('options turned off: the cached lock and switch are removed, not the accessory', async () => {
+    const cached = new FakePlatformAccessory('Garage', hap.uuid.generate(uuidSeed('DEVICE_1')));
+    cached.context = { host: '192.0.2.10', name: 'Garage' };
+    cached.addService(S.LockMechanism, 'Charger lock', LOCK_SUBTYPE);
+    cached.addService(S.Switch, 'Charge now', CHARGE_NOW_SUBTYPE);
+    const { fake, at, launch, charger } = setup(undefined, [cached]);
+    await launch();
+    assert.equal(cached.getServiceById(S.LockMechanism, LOCK_SUBTYPE), undefined);
+    assert.equal(cached.getServiceById(S.Switch, CHARGE_NOW_SUBTYPE), undefined);
+    assert.ok(at('info').includes('Garage: "Charger lock" removed (enableLockControl is off)'));
+    assert.ok(at('info').includes('Garage: "Charge now" removed (enableScheduleControl is off)'));
+    assert.deepEqual(fake.unregistered, []);
+    assert.ok(fake.updated.includes(cached));
+    assert.deepEqual(charger.sent, []);
   });
 });

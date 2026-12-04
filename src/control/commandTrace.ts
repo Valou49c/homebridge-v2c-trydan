@@ -4,7 +4,7 @@
 
 import { createHash } from 'node:crypto';
 
-import { ControlRefusedError } from './pauseController.js';
+import { ControlRefusedError } from './commandController.js';
 
 export type CommandOrigin = 'HomeKit' | 'Matter';
 

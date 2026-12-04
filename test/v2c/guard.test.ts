@@ -1,7 +1,9 @@
-// Guard of the single write path (ADR 0002).
+// Guard of the single write path (ADR 0002, ADR 0004).
 // - "/read" must never appear anywhere in src/.
 // - "/write" must appear exactly once in src/: the WRITE_PREFIX constant of src/v2c/localClient.ts,
 //   from which the client builds the allowlisted URLs only.
+// - setLocked and setTimer (ADR 0004, accepted): named only in the client and in the command controller, the single
+//   path from the lock and Charge now tiles (each behind its option); no other file of src/ or dist/ names them.
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
@@ -48,6 +50,12 @@ describe('write path guard: src/', () => {
     }
     assert.deepEqual(hits, [`${WRITE_FILE}: ${WRITE_LINE}`]);
   });
+
+  it('setLocked and setTimer are named in the client and the command controller only', () => {
+    const hits = files.filter((file) => /setLocked|setTimer/.test(readFileSync(srcDir + file, 'utf8')));
+    assert.deepEqual(hits, ['control/commandController.ts', WRITE_FILE]);
+    assert.match(readFileSync(srcDir + WRITE_FILE, 'utf8'), /setLocked\(locked: boolean\)/);
+  });
 });
 
 // Compiled output (what Homebridge runs and what the package contains). `npm run check` builds
@@ -82,6 +90,13 @@ describe('write path guard: dist/', () => {
       }
     }
     assert.deepEqual(hits, [`v2c/localClient.js: ${WRITE_LINE}`]);
+  });
+
+  it('setLocked and setTimer are named in the compiled client and command controller only', () => {
+    const allowed = ['v2c/localClient.js', 'v2c/localClient.d.ts', 'control/commandController.js', 'control/commandController.d.ts'];
+    const hits = files.filter((file) => !allowed.includes(file) && /setLocked|setTimer/.test(content(file)));
+    assert.deepEqual(hits, []);
+    assert.match(content('v2c/localClient.js'), /setLocked\(locked\)/);
   });
 
   it('source maps carry no source text (no sourcesContent)', () => {

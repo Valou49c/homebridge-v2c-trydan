@@ -94,6 +94,25 @@ describe('alerts: disabled charger (Locked)', () => {
   });
 });
 
+describe('alerts: voluntary lock (enableLockControl)', () => {
+  const locked = (disabled: boolean | undefined): Inputs => ({ slaveError: undefined, disabled, timerEnabled: undefined });
+
+  it('info, not warn: "charger locked" and "charger unlocked"; the refused commands are named', () => {
+    const lines = run({ ...OPTIONS, lockControl: true, chargeNow: true }, [locked(true), locked(false)]);
+    assert.deepEqual(lines.map((line) => [line.level, line.message]), [
+      ['info', 'charger locked (Locked); pause, resume and Charge now commands are refused'],
+      ['info', 'charger unlocked'],
+    ]);
+    assert.deepEqual(run({ ...OPTIONS, control: false, lockControl: true }, [locked(true)]).map((line) => [line.level, line.message]),
+      [['info', 'charger locked (Locked)']]);
+  });
+
+  it('without the option, Charge now is still named in the warning', () => {
+    assert.deepEqual(run({ ...OPTIONS, control: false, chargeNow: true }, [locked(true)]).map((line) => [line.level, line.message]),
+      [['warn', 'charger disabled (Locked); Charge now commands are refused']]);
+  });
+});
+
 describe('alerts: schedule (Timer)', () => {
   const timer = (timerEnabled: boolean | undefined): Inputs => ({ slaveError: undefined, disabled: undefined, timerEnabled });
 

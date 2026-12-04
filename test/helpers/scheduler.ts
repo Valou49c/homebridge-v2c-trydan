@@ -1,6 +1,6 @@
 // Simulated clock and scheduler for poller and platform tests.
 
-import type { PauseWriter } from '../../src/control/pauseController.js';
+import type { CommandWriter, PauseWriter } from '../../src/control/commandController.js';
 import type { Scheduler } from '../../src/polling/poller.js';
 import type { ReadOptions, WriteResult } from '../../src/v2c/localClient.js';
 import { parseRealTimeData } from '../../src/v2c/parseRealTimeData.js';
@@ -90,12 +90,18 @@ export class ScriptedClient implements PauseWriter {
   }
 }
 
+type Writable = 'paused' | 'locked' | 'timer';
+const KEYWORD: Record<Writable, string> = { paused: 'Paused', locked: 'Locked', timer: 'Timer' };
+
 /**
- * Stateful fake charger: readings reflect its current Paused value; a write is applied after
- * `applyAfterReads` subsequent reads (0 = immediately), unless `ignoreWrites`.
+ * Stateful fake charger: readings reflect its current Paused, Locked and Timer values; a write is applied after
+ * `applyAfterReads` subsequent reads (0 = immediately), unless `ignoreWrites`. Like the fake charger of
+ * scripts/, a Locked or Timer write sets that field only (no simulated effect on the charge).
  */
-export class FakeCharger implements PauseWriter {
+export class FakeCharger implements CommandWriter {
   paused: 0 | 1 = 0;
+  locked: 0 | 1 = 0;
+  timer: 0 | 1 = 1;
   id = 'DEVICE_1';
   chargeState = 1;
   /** ChargePower reported while not paused (paused: always 0 W) */
@@ -103,7 +109,12 @@ export class FakeCharger implements PauseWriter {
   applyAfterReads = 0;
   ignoreWrites = false;
   offline = false;
+  /** Paused writes */
   readonly writes: boolean[] = [];
+  readonly lockWrites: boolean[] = [];
+  readonly timerWrites: boolean[] = [];
+  /** Every write, oldest first, as Paused=1, Locked=0 or Timer=1 */
+  readonly sent: string[] = [];
   reads = 0;
   freshReads = 0;
   writeError: Error | undefined;
@@ -113,15 +124,30 @@ export class FakeCharger implements PauseWriter {
   patch: Record<string, unknown> = {};
   /** RealTimeData fields removed before parsing (partial answer) */
   omit: string[] = [];
-  #pending: { value: 0 | 1; remaining: number } | undefined;
+  #pending: { field: Writable; value: 0 | 1; remaining: number } | undefined;
 
-  async setPaused(paused: boolean): Promise<WriteResult> {
+  setPaused(paused: boolean): Promise<WriteResult> {
     this.writes.push(paused);
+    return this.#write('paused', paused);
+  }
+
+  setLocked(locked: boolean): Promise<WriteResult> {
+    this.lockWrites.push(locked);
+    return this.#write('locked', locked);
+  }
+
+  setTimer(enabled: boolean): Promise<WriteResult> {
+    this.timerWrites.push(enabled);
+    return this.#write('timer', enabled);
+  }
+
+  async #write(field: Writable, value: boolean): Promise<WriteResult> {
+    this.sent.push(`${KEYWORD[field]}=${value ? 1 : 0}`);
     if (this.writeError !== undefined) {
       throw this.writeError;
     }
     if (!this.ignoreWrites) {
-      this.#pending = { value: paused ? 1 : 0, remaining: this.applyAfterReads };
+      this.#pending = { field, value: value ? 1 : 0, remaining: this.applyAfterReads };
       this.#maybeApply();
     }
     return OK_WRITE;
@@ -146,7 +172,8 @@ export class FakeCharger implements PauseWriter {
   reading(): RealTimeReading {
     const payload: Record<string, unknown> = {
       ...(JSON.parse(fixtureBody(LOCAL_RESPONSES.realtimeConnected)) as Record<string, unknown>),
-      ID: this.id, Paused: this.paused, ChargeState: this.chargeState, ChargePower: this.paused === 1 ? 0 : this.chargePowerW,
+      ID: this.id, Paused: this.paused, Locked: this.locked, Timer: this.timer, ChargeState: this.chargeState,
+      ChargePower: this.paused === 1 ? 0 : this.chargePowerW,
       ...(this.houseBaseW === undefined ? {} : { HousePower: this.houseBaseW + (this.paused === 1 ? 0 : this.chargePowerW) }),
       ...this.patch,
     };
@@ -158,7 +185,7 @@ export class FakeCharger implements PauseWriter {
 
   #maybeApply(): void {
     if (this.#pending !== undefined && this.#pending.remaining <= 0) {
-      this.paused = this.#pending.value;
+      this[this.#pending.field] = this.#pending.value;
       this.#pending = undefined;
     }
   }

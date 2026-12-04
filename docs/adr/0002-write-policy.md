@@ -1,6 +1,7 @@
 # ADR 0002: Write policy (pause and resume only)
 
-- Status: **Accepted**
+- Status: **Accepted**; extended by [ADR 0004](0004-lock-and-schedule-writes.md) (0.7.0): the allowlist also has `Locked` and `Timer` (0 or 1), with
+  the same principles
 - Date: 2026-11-22
 
 ## Context
@@ -27,10 +28,14 @@ new value confirms it.
    verification), the charger disabled (`Locked` 1, since 0.6.0), or less than 5 s since the previous write. Same value as the cache: nothing sent. With HomeKit a
    refusal does **not** cancel the request: the Home app sends a refused request again and the first one accepted
    is applied. The 5 s rule limits the write rate; it is not a protection against an accidental tap.
+   *Since 2026-12-03 ([ADR 0005](0005-slow-charger-tolerance.md))*: "offline" and "stale" mean no fresh reading
+   (the same 90 s rule as the tiles; offline when the last read failed, stale otherwise): a failed last read alone no
+   longer refuses a command. After a failed read, a value equal to the cache is written anyway (idempotent) rather
+   than "nothing sent".
 5. **Read-back verification**: after a 2xx, `RealTimeData` is read immediately, then up to 3 times 2 s apart, until
    `Paused` has the expected value. Confirmed: cache and Home app updated. Not confirmed: the Home app shows the value
    really read and a warning is logged. The verification runs in the background so that `onSet` answers within HAP's
-   limits (it waits for the write answer only, 5 s timeout).
+   limits (it waits for the write answer only, 5 s timeout; 8 s since ADR 0005).
 6. **No automatic retry**, ever: neither the write nor the command.
 7. **Stale reads never overwrite a confirmed state**: a poll whose request started before the write is discarded,
    and the outlet keeps showing the requested value until the verification ends.

@@ -13,6 +13,7 @@ import type { MatterAccessory, PlatformConfig } from 'homebridge';
 
 import { CONTROL_SUBTYPE } from '../../src/homekit/chargerAccessory.js';
 import { CHARGER_OUTLET_UUID_SUFFIX } from '../../src/matter/chargerOutlet.js';
+import { CHARGE_NOW_UUID_SUFFIX, LOCK_UUID_SUFFIX } from '../../src/matter/commandTiles.js';
 import { CHARGER_UUID_SUFFIX, HOUSE_UUID_SUFFIX } from '../../src/matter/energySensor.js';
 import { V2CTrydanPlatform } from '../../src/platform.js';
 import { PLATFORM_NAME } from '../../src/settings.js';
@@ -50,6 +51,8 @@ const SERIAL = serialFromDeviceId('DEVICE_1');
 
 interface SetupOptions {
   enableControl?: boolean;
+  enableLockControl?: boolean;
+  enableScheduleControl?: boolean;
   enableEnergy?: boolean;
   enableHousePower?: boolean;
   /** Default: a new FakeMatter. 'absent': Homebridge without Matter (no isMatterEnabled, no api.matter) */
@@ -77,6 +80,8 @@ function setup(options: SetupOptions = {}) {
     chargers: [{
       name: 'Garage', host: '192.0.2.10', enableControl: options.enableControl ?? false, enableEnergy: options.enableEnergy ?? true,
       enableHousePower: options.enableHousePower ?? false,
+      ...(options.enableLockControl === undefined ? {} : { enableLockControl: options.enableLockControl }),
+      ...(options.enableScheduleControl === undefined ? {} : { enableScheduleControl: options.enableScheduleControl }),
     }],
     pollIntervalSeconds: 10,
     ...(options.language === null ? {} : { language: options.language ?? 'fr' }),
@@ -291,7 +296,7 @@ describe('Matter outlet "Borne" (enableControl): measurement and command', () =>
     assert.ok(Math.abs((readSaved(storagePath).chargers[SERIAL]?.chargeWh ?? 0) - 1200) < 0.01);
   });
 
-  it('off goes through the pause controller (one write, read-back), the HAP outlet follows', async () => {
+  it('off goes through the command controller (one write, read-back), the HAP outlet follows', async () => {
     const { fake, charger, clock, launch, matter, at } = setup({ enableControl: true });
     assert.ok(matter);
     await launch();
@@ -328,8 +333,10 @@ describe('Matter outlet "Borne" (enableControl): measurement and command', () =>
     assert.ok(at('debug').some((line) => line.startsWith('Garage: Matter set "Borne" to on (cached: paused')));
     assert.ok(!at('info').concat(at('warn')).some((line) => line.includes('by HomeKit')), 'no Matter command logged as HomeKit');
     charger.offline = true;
-    await clock.advance(10_000);
+    // Reads failing but the reading still fresh (90 s): the command would be accepted; beyond: refused
+    await clock.advance(91_000);
     await assert.rejects(matter.invoke(OUTLET_UUID, 'on'), Failure);
+    assert.ok(at('warn').includes('Garage: resume requested by Matter refused (charger offline)'));
     assert.deepEqual(charger.writes, [true]);
   });
 
@@ -432,7 +439,7 @@ describe('Matter sensors ("Borne" without enableControl, "Maison")', () => {
       assert.deepEqual(matter.updatesOf(uuid, 'onOff'), []);
     }
     assert.deepEqual(charger.writes, []);
-    assert.ok(!at('info').some((line) => line.includes('requested by')), 'the pause controller is never involved');
+    assert.ok(!at('info').some((line) => line.includes('requested by')), 'the command controller is never involved');
   });
 
   it('with enableControl, "Maison" is still a sensor without any command', async () => {
@@ -466,7 +473,7 @@ describe('Reachability', () => {
     ['outlet "Borne" and "Maison"', { enableControl: true, enableHousePower: true }, [[OUTLET_UUID, 'Borne'], [HOUSE_UUID, 'Maison']]],
     ['sensor "Borne"', {}, [[SENSOR_UUID, 'Borne']]],
   ] as const) {
-    it(`${label}: unreachable and no measurement as soon as the reading is stale (3 intervals), back on return`, async () => {
+    it(`${label}: unreachable and no measurement as soon as the reading is stale (90 s, as the tiles), back on return`, async () => {
       const { at, clock, charger, launch, matter } = setup(options);
       assert.ok(matter);
       charger.chargeState = 2;
@@ -478,12 +485,15 @@ describe('Reachability', () => {
         assert.equal(matter.value(uuid, 'bridgedDeviceBasicInformation', 'reachable'), undefined, 'reachable as registered');
       }
       charger.offline = true;
-      // Last reading at t=0; failed reads at 10 s and 30 s (still fresh at exactly 30 s), next attempt only at 70 s
-      await clock.advance(30_000);
+      // Last reading at t=0; failed reads every 10 s (still fresh at exactly 90 s); the stale timer fires at 90 s + 1 ms
+      await clock.advance(30_001);
+      assert.equal(power(matter, all[0][0]), 7_200_000, 'beyond 3 intervals: still measured');
+      await clock.advance(90_000 - 30_001);
       assert.equal(power(matter, all[0][0]), 7_200_000);
+      assert.equal(matter.value(all[0][0], 'bridgedDeviceBasicInformation', 'reachable'), undefined, 'exactly 90 s: still reachable');
       await clock.advance(2);
       for (const [uuid, name] of all) {
-        assert.equal(power(matter, uuid), null, `${name}: published at 30 s, not at the 70 s attempt`);
+        assert.equal(power(matter, uuid), null, `${name}: published at 90 s, not at the 100 s attempt`);
         assert.equal(matter.value(uuid, 'bridgedDeviceBasicInformation', 'reachable'), false, name);
         assert.ok(at('debug').includes(`Garage: Matter "${name}" unreachable (no fresh reading)`));
       }
@@ -1027,9 +1037,9 @@ describe('Matter and energy code never touches the network', () => {
     }
   });
 
-  it('the sensors have no access to the pause controller', () => {
+  it('the sensors have no access to the command controller', () => {
     const text = readFileSync(new URL('../../../src/matter/energySensor.ts', import.meta.url), 'utf8');
-    for (const forbidden of ['pauseController', 'requestOn', 'handlers']) {
+    for (const forbidden of ['commandController', 'pauseController', 'requestOn', 'handlers']) {
       assert.ok(!text.includes(forbidden), `energySensor.ts contains ${forbidden}`);
     }
   });
@@ -1089,5 +1099,109 @@ describe('Names by language: created accessories only, UUIDs unchanged', () => {
     assert.equal(matter.accessory(HOUSE_UUID).displayName, 'Maison');
     assert.ok(off.at('info').some((line) => line.startsWith('Garage: the Matter accessory "Borne" is removed (replaced by the sensor "Charger", '
       + 'enableControl is off)')));
+  });
+});
+
+describe('Matter: "Charger lock" (DoorLock) and "Charge now" (outlet), ADR 0004', () => {
+  const LOCK_UUID = uuidOf(LOCK_UUID_SUFFIX);
+  const NOW_UUID = uuidOf(CHARGE_NOW_UUID_SUFFIX);
+
+  it('created only with energy over Matter and their option, in the language; no measurement cluster', async () => {
+    const { matter, launch, at, clock } = setup({ enableLockControl: true, enableScheduleControl: true });
+    assert.ok(matter);
+    await launch();
+    await clock.advance(0);
+    const lock = matter.accessory(LOCK_UUID);
+    const now = matter.accessory(NOW_UUID);
+    assert.deepEqual([lock.displayName, now.displayName], ['Verrou de la borne', 'Charge immédiate']);
+    assert.deepEqual(lock.deviceType, matter.deviceTypes.DoorLock);
+    assert.deepEqual(now.deviceType, matter.deviceTypes.OnOffOutlet);
+    assert.deepEqual(Object.keys(lock.clusters ?? {}), ['doorLock']);
+    assert.deepEqual(Object.keys(now.clusters ?? {}), ['onOff']);
+    assert.equal(lock.serialNumber, `${SERIAL}-lock`);
+    assert.equal(matter.value(LOCK_UUID, 'doorLock', 'lockState'), 2, 'Locked 0: Unlocked');
+    assert.equal(matter.value(NOW_UUID, 'onOff', 'onOff'), false, 'Timer 1: Charge now off');
+    for (const uuid of [LOCK_UUID, NOW_UUID]) {
+      assert.deepEqual(matter.updatesOf(uuid, 'electricalPowerMeasurement'), []);
+      assert.deepEqual(matter.updatesOf(uuid, 'electricalEnergyMeasurement'), []);
+      assert.deepEqual(matter.updatesOf(uuid, 'onOff').filter(() => uuid === LOCK_UUID), [], 'the lock never pushes OnOff');
+    }
+    assert.ok(at('info').includes('Garage: Matter accessory "Verrou de la borne" created'));
+  });
+
+  it('without enableEnergy: no Matter tile (HAP tiles only)', async () => {
+    const { matter, launch } = setup({ enableEnergy: false, enableLockControl: true, enableScheduleControl: true });
+    assert.ok(matter);
+    await launch();
+    assert.deepEqual(matter.registered, []);
+  });
+
+  it('lockDoor: one Locked=1 write, confirmed; the HAP lock follows; refused while busy (Busy)', async () => {
+    const { matter, fake, launch, clock, charger, at } = setup({ enableLockControl: true, enableScheduleControl: true });
+    assert.ok(matter);
+    await launch();
+    await clock.advance(0);
+    charger.applyAfterReads = 2; // the read-back takes two more reads: the command stays in progress
+    await matter.invokeLock(LOCK_UUID, 'lockDoor');
+    await assert.rejects(matter.invoke(NOW_UUID, 'on'), (error: unknown) => error instanceof Busy);
+    await clock.advance(4000);
+    await flush();
+    assert.deepEqual(charger.sent, ['Locked=1']);
+    assert.ok(at('info').includes('Garage: lock requested by Matter'));
+    assert.ok(at('info').includes('Garage: lock confirmed'));
+    assert.equal(matter.value(LOCK_UUID, 'doorLock', 'lockState'), 1);
+    const hapLock = fake.registered[0]?.getService(hap.Service.LockMechanism);
+    assert.ok(hapLock);
+    assert.equal(await readCharacteristic(hapLock, hap.Characteristic.LockCurrentState), hap.Characteristic.LockCurrentState.SECURED);
+  });
+
+  it('Charge now on: one Timer=0 write; refused (Failure) while locked; a change made elsewhere is followed', async () => {
+    const { matter, launch, clock, charger } = setup({ enableLockControl: true, enableScheduleControl: true });
+    assert.ok(matter);
+    await launch();
+    await clock.advance(0);
+    await matter.invoke(NOW_UUID, 'on');
+    await clock.advance(2000);
+    await flush();
+    assert.deepEqual(charger.sent, ['Timer=0']);
+    charger.timer = 1;
+    charger.locked = 1;
+    await clock.advance(10_000);
+    await flush();
+    assert.equal(matter.value(NOW_UUID, 'onOff', 'onOff'), false, 'Timer 1 set elsewhere: off');
+    assert.equal(matter.value(LOCK_UUID, 'doorLock', 'lockState'), 1, 'locked elsewhere: Locked');
+    await assert.rejects(matter.invoke(NOW_UUID, 'on'), (error: unknown) => error instanceof Failure);
+    assert.deepEqual(charger.sent, ['Timer=0']);
+  });
+
+  it('stale: both tiles unreachable', async () => {
+    const { matter, launch, clock, charger } = setup({ enableLockControl: true, enableScheduleControl: true });
+    assert.ok(matter);
+    await launch();
+    await clock.advance(0);
+    charger.offline = true;
+    await clock.advance(120_000);
+    await flush();
+    for (const uuid of [LOCK_UUID, NOW_UUID]) {
+      assert.deepEqual(matter.updatesOf(uuid, 'bridgedDeviceBasicInformation').at(-1), { reachable: false });
+    }
+  });
+
+  it('options turned off: the cached Matter tiles are removed', async () => {
+    const first = setup({ enableLockControl: true, enableScheduleControl: true });
+    assert.ok(first.matter);
+    await first.launch();
+    await first.clock.advance(0);
+    const cachedLock = first.matter.accessory(LOCK_UUID);
+    const cachedNow = first.matter.accessory(NOW_UUID);
+    const second = setup({ matter: first.matter, storagePath: first.storagePath });
+    second.platform.configureMatterAccessory(cachedLock);
+    second.platform.configureMatterAccessory(cachedNow);
+    await second.launch();
+    await second.clock.advance(0);
+    await flush();
+    assert.deepEqual(first.matter.unregistered.map((accessory) => accessory.UUID).sort(), [LOCK_UUID, NOW_UUID].sort());
+    assert.ok(second.at('info').includes('Matter accessory "Verrou de la borne" removed: enableLockControl is off'));
+    assert.ok(second.at('info').includes('Matter accessory "Charge immédiate" removed: enableScheduleControl is off'));
   });
 });

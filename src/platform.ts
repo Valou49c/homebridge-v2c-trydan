@@ -2,23 +2,25 @@ import type { API, DynamicPlatformPlugin, Logging, MatterAccessory, PlatformAcce
 
 import { parseConfig } from './config.js';
 import type { ChargerConfig, PluginConfig } from './config.js';
-import { PauseController } from './control/pauseController.js';
-import type { CommandSource, OutletDisplay, PauseWriter } from './control/pauseController.js';
+import { CommandController, ControlRefusedError } from './control/commandController.js';
+import type { CommandDisplay, CommandKind, CommandSource, CommandWriter, OutletDisplay } from './control/commandController.js';
 import { displayedChargePowerW, matterPowerValues } from './energy/chargePower.js';
 import { EnergyIntegrator } from './energy/energyIntegrator.js';
 import { EnergyStore } from './energy/energyStore.js';
 import { HouseSmoother, housePowerW, matterHouseValues } from './energy/housePower.js';
 import { ChargerAccessory } from './homekit/chargerAccessory.js';
-import type { ChargeControl } from './homekit/chargerAccessory.js';
-import { outletOnValue } from './homekit/mapping.js';
+import type { ChargeControl, ChargerAccessoryOptions } from './homekit/chargerAccessory.js';
+import { chargeNowValue, outletOnValue } from './homekit/mapping.js';
 import type { BridgedAccessory, MatterLike } from './matter/bridgedAccessory.js';
 import { CHARGER_OUTLET_UUID_SUFFIX, ChargerOutlet } from './matter/chargerOutlet.js';
+import { CHARGE_NOW_UUID_SUFFIX, ChargeNowOutlet, ChargerLock, LOCK_UUID_SUFFIX } from './matter/commandTiles.js';
+import type { CommandTileOptions } from './matter/commandTiles.js';
 import { CHARGER_UUID_SUFFIX, EnergySensor, HOUSE_UUID_SUFFIX } from './matter/energySensor.js';
 import { NAMES, namesFor } from './i18n.js';
 import type { Names } from './i18n.js';
 import { LEGACY_ACCESSORIES } from './matter/legacy.js';
 import type { RetiredAccessory } from './matter/legacy.js';
-import { ChargerPoller, STALE_AFTER_INTERVALS, realScheduler } from './polling/poller.js';
+import { ChargerPoller, realScheduler, staleAfterMs } from './polling/poller.js';
 import type { ChargerReader, Scheduler } from './polling/poller.js';
 import { PLATFORM_NAME, PLUGIN_NAME } from './settings.js';
 import { serialFromDeviceId, uuidSeed } from './v2c/identity.js';
@@ -32,13 +34,28 @@ import type { RealTimeReading } from './v2c/types.js';
 export const MIN_MATTER_HOMEBRIDGE = '2.5.0';
 
 
+/** Commands enabled by the options of a charger (ADR 0002, ADR 0004) */
+export function commandsOf(charger: ChargerConfig): ReadonlySet<CommandKind> {
+  const commands = new Set<CommandKind>();
+  if (charger.enableControl) {
+    commands.add('pause');
+  }
+  if (charger.enableLockControl) {
+    commands.add('lock');
+  }
+  if (charger.enableScheduleControl) {
+    commands.add('chargeNow');
+  }
+  return commands;
+}
+
 /** A replaced accessory of this charger, with its UUID */
 type Retired = RetiredAccessory & { uuid: string; legacy: boolean };
 
 /** Optional dependencies, injected by tests only (Homebridge passes three arguments). */
 export interface PlatformDeps {
-  /** allowWrites is true only for a charger whose enableControl is on */
-  createClient?: (host: string, options: { allowWrites: boolean }) => ChargerReader & PauseWriter;
+  /** allowWrites is true only for a charger with enableControl, enableLockControl or enableScheduleControl on */
+  createClient?: (host: string, options: { allowWrites: boolean }) => ChargerReader & CommandWriter;
   scheduler?: Scheduler;
   now?: () => number;
   /** Homebridge storage directory (default: api.user.storagePath()) */
@@ -56,6 +73,10 @@ interface EnergyBinding {
   integrator: EnergyIntegrator;
   /** House sensor: house without the car, smoothed (houseWh); only with enableHousePower */
   house: EnergySensor | undefined;
+  /** Matter "Charger lock" (DoorLock), only with enableLockControl */
+  lock: ChargerLock | undefined;
+  /** Matter "Charge now" (OnOffOutlet without measurement), only with enableScheduleControl */
+  chargeNow: ChargeNowOutlet | undefined;
   /** Always present: without enableHousePower it is not fed, and houseWh is kept as it was */
   houseIntegrator: EnergyIntegrator;
   smoother: HouseSmoother;
@@ -72,7 +93,7 @@ interface EnergyBinding {
   delivering: boolean;
   /** False until the first reading of this run (a session already in progress is "partial") */
   seen: boolean;
-  /** Fires when the last reading becomes stale (3 intervals): no measurement, unreachable */
+  /** Fires when the last reading becomes stale (staleAfterMs): no measurement, unreachable */
   staleTimer: unknown;
 }
 
@@ -86,8 +107,8 @@ interface ChargerContext {
 interface Binding {
   charger: ChargerConfig;
   poller: ChargerPoller;
-  /** Only when enableControl is on */
-  controller: PauseController | undefined;
+  /** Only when enableControl, enableLockControl or enableScheduleControl is on; it accepts those commands only */
+  controller: CommandController | undefined;
   handler: ChargerAccessory | undefined;
   /** UUID confirmed by a successful reading during this session */
   uuid: string | undefined;
@@ -207,9 +228,14 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
   }
 
   #start(settings: PluginConfig): void {
-    const controlled = settings.chargers.filter((charger) => charger.enableControl).length;
+    const count = (pick: (charger: ChargerConfig) => boolean) => settings.chargers.filter(pick).length;
+    const controls = [
+      [count((charger) => charger.enableControl), 'pause/resume'],
+      [count((charger) => charger.enableLockControl), 'lock'],
+      [count((charger) => charger.enableScheduleControl), 'Charge now'],
+    ].filter(([n]) => n !== 0).map(([n, what]) => `${what} control enabled for ${n}`);
     this.log.info(`${settings.chargers.length} charger(s) configured, polling every ${settings.pollIntervalSeconds} s, `
-      + (controlled === 0 ? 'read-only' : `pause/resume control enabled for ${controlled}`));
+      + (controls.length === 0 ? 'read-only' : controls.join(', ')));
     const createClient = this.#deps.createClient
       ?? ((host: string, options: { allowWrites: boolean }) => new LocalV2cClient({ host, allowWrites: options.allowWrites }));
     const scheduler = this.#deps.scheduler ?? realScheduler;
@@ -224,8 +250,10 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
     }
 
     for (const charger of settings.chargers) {
-      // The write-capable client exists only for a controllable charger (ADR 0002)
-      const client = createClient(charger.host, { allowWrites: charger.enableControl });
+      // The write-capable client exists only for a controllable charger (ADR 0002, ADR 0004); the controller accepts
+      // the enabled commands only
+      const commands = commandsOf(charger);
+      const client = createClient(charger.host, { allowWrites: commands.size > 0 });
       // Filled right below; readings only arrive after start()
       const slot: { binding?: Binding } = {};
       const poller = new ChargerPoller({
@@ -252,20 +280,23 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
         alerts: {
           clampUsed: charger.enableEnergy && charger.enableHousePower,
           control: charger.enableControl,
+          lockControl: charger.enableLockControl,
+          chargeNow: charger.enableScheduleControl,
           scheduleShown: charger.showSchedule,
         },
       });
       const binding: Binding = {
         charger,
         poller,
-        controller: charger.enableControl
-          ? new PauseController({
+        controller: commands.size > 0
+          ? new CommandController({
             name: charger.name,
             host: charger.host,
             client,
             poller,
             log: this.log,
             now,
+            commands,
             sleep: (ms) => new Promise<void>((resolve) => {
               scheduler.setTimeout(resolve, ms);
             }),
@@ -366,16 +397,24 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
       trace: { log: this.log, name: binding.charger.name, origin: 'HomeKit' },
       names: this.#names,
       showSchedule: binding.charger.showSchedule,
+      ...this.#tileControls(binding),
     });
     if (handler.removedOutlet) {
       this.log.info(`${binding.charger.name}: "${handler.outletName}" removed (enableControl is off)`);
-    } else if (binding.controller !== undefined) {
+    } else if (binding.charger.enableControl) {
       this.log.info(`${binding.charger.name}: control enabled ("${handler.outletName}": pause and resume only)`);
     }
     if (handler.removedSchedule) {
       this.log.info(`${binding.charger.name}: "${handler.scheduleName}" removed (showSchedule is off)`);
     }
-    if (handler.removedOutlet || handler.removedSchedule) {
+    for (const [tile, option] of [[handler.lockTile, 'enableLockControl'], [handler.chargeNowTile, 'enableScheduleControl']] as const) {
+      if (tile.removed) {
+        this.log.info(`${binding.charger.name}: "${tile.name}" removed (${option} is off)`);
+      } else if (tile.service !== undefined) {
+        this.log.info(`${binding.charger.name}: "${tile.name}" enabled (${option})`);
+      }
+    }
+    if (handler.removedOutlet || handler.removedSchedule || handler.lockTile.removed || handler.chargeNowTile.removed) {
       this.api.updatePlatformAccessories([accessory]);
     }
     return handler;
@@ -423,8 +462,43 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
 
   #hapControl(binding: Binding): ChargeControl | undefined {
     const controller = binding.controller;
-    return controller === undefined ? undefined : {
+    return controller === undefined || !binding.charger.enableControl ? undefined : {
       requestOn: (on, _display, name) => controller.requestOn(on, this.#display(binding), { origin: 'HomeKit', control: name }),
+    };
+  }
+
+  /**
+   * Lock and Charge now of the HAP accessory, each only when its option is on. HAP and Matter commands share the
+   * controller and the display of each tile (see #tileDisplay).
+   */
+  #tileControls(binding: Binding): Pick<ChargerAccessoryOptions, 'lock' | 'chargeNow'> {
+    const controller = binding.controller;
+    if (controller === undefined) {
+      return {};
+    }
+    return {
+      ...(binding.charger.enableLockControl ? {
+        lock: { request: (locked, name) => controller.requestLock(locked, this.#tileDisplay(binding, 'lock'), { origin: 'HomeKit', control: name }) },
+      } : {}),
+      ...(binding.charger.enableScheduleControl ? {
+        chargeNow: { request: (on, name) => controller.requestChargeNow(on, this.#tileDisplay(binding, 'chargeNow'), { origin: 'HomeKit', control: name }) },
+      } : {}),
+    };
+  }
+
+  /** The display of a lock or Charge now command: the HAP tile (and the Matter one, when there is one). */
+  #tileDisplay(binding: Binding, tile: 'lock' | 'chargeNow'): CommandDisplay {
+    const hap = () => (tile === 'lock' ? binding.handler?.lockDisplay : binding.handler?.chargeNowDisplay);
+    const matter = () => (tile === 'lock' ? binding.energy?.lock?.display : binding.energy?.chargeNow?.display);
+    return {
+      hold: (on) => {
+        hap()?.hold(on);
+        matter()?.hold(on);
+      },
+      release: (pushCached) => {
+        hap()?.release(pushCached);
+        matter()?.release(pushCached);
+      },
     };
   }
 
@@ -436,6 +510,8 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
       energy.smoother.reset();
       energy.charger.setUnavailable();
       energy.house?.setUnavailable();
+      energy.lock?.setUnavailable();
+      energy.chargeNow?.setUnavailable();
     }
   }
 
@@ -458,7 +534,7 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
     const sensor = (suffix: string, name: string, serialSuffix: string) => new EnergySensor({
       matter, uuid: uuidOf(suffix), displayName: nameOf(suffix, name), serial, serialSuffix, chargerName, firmware, log: this.log, now: this.#now,
     });
-    const controller = binding.controller;
+    const controller = binding.charger.enableControl ? binding.controller : undefined;
     const outletName = nameOf(CHARGER_OUTLET_UUID_SUFFIX, this.#names.charger);
     const matterSource: CommandSource = Object.freeze({ origin: 'Matter', control: outletName });
     const charger = controller === undefined ? sensor(CHARGER_UUID_SUFFIX, this.#names.charger, 'charger') : new ChargerOutlet({
@@ -477,8 +553,32 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
       now: this.#now,
       defer: this.#deps.defer,
     });
+    // Lock and Charge now (ADR 0004): same controller and displays as their HAP tiles
+    const tileOptions = (kind: 'lock' | 'chargeNow'): CommandTileOptions => {
+      const suffix = kind === 'lock' ? LOCK_UUID_SUFFIX : CHARGE_NOW_UUID_SUFFIX;
+      const displayName = nameOf(suffix, kind === 'lock' ? this.#names.lock : this.#names.chargeNow);
+      const source: CommandSource = Object.freeze({ origin: 'Matter', control: displayName });
+      const tileController = binding.controller;
+      const options = {
+        matter, uuid: uuidOf(suffix), displayName, serial, chargerName, firmware, log: this.log, now: this.#now, defer: this.#deps.defer,
+        trace: { log: this.log, name: chargerName, origin: 'Matter' as const },
+        command: kind === 'lock' ? {
+          request: (locked: boolean) => (tileController === undefined ? Promise.reject(new ControlRefusedError('NOT_ENABLED'))
+            : tileController.requestLock(locked, this.#tileDisplay(binding, 'lock'), source)),
+          cached: () => binding.poller.lastReading?.state.disabled,
+        } : {
+          request: (on: boolean) => (tileController === undefined ? Promise.reject(new ControlRefusedError('NOT_ENABLED'))
+            : tileController.requestChargeNow(on, this.#tileDisplay(binding, 'chargeNow'), source)),
+          cached: () => chargeNowValue(binding.poller.lastReading?.state.timerEnabled),
+        },
+      };
+      return options;
+    };
+    const lock = binding.charger.enableLockControl ? new ChargerLock(tileOptions('lock')) : undefined;
+    const chargeNow = binding.charger.enableScheduleControl ? new ChargeNowOutlet(tileOptions('chargeNow')) : undefined;
     const houseEnabled = binding.charger.enableHousePower;
     const saved = store.get(serial);
+    // Not staleAfterMs: power is not integrated over a gap longer than 3 intervals, even while the tiles still show values
     const maxGapMs = 3 * this.#intervalMs;
     // Accessories of this charger that the current options do not use: removed, after their energy is read
     const houseName = nameOf(HOUSE_UUID_SUFFIX, this.#names.house);
@@ -490,6 +590,13 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
     if (!houseEnabled) {
       unused.push({ suffix: HOUSE_UUID_SUFFIX, name: houseName, total: 'houseWh', reason: 'enableHousePower is off' });
     }
+    if (lock === undefined) {
+      unused.push({ suffix: LOCK_UUID_SUFFIX, name: nameOf(LOCK_UUID_SUFFIX, this.#names.lock), total: undefined, reason: 'enableLockControl is off' });
+    }
+    if (chargeNow === undefined) {
+      unused.push({ suffix: CHARGE_NOW_UUID_SUFFIX, name: nameOf(CHARGE_NOW_UUID_SUFFIX, this.#names.chargeNow), total: undefined,
+        reason: 'enableScheduleControl is off' });
+    }
     // Names in the logs: the cached accessory's own name when there is one
     const retired: Retired[] = [
       ...LEGACY_ACCESSORIES.map((entry) => ({ ...entry, name: nameOf(entry.suffix, entry.name), uuid: uuidOf(entry.suffix), legacy: true })),
@@ -500,6 +607,8 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
       charger,
       integrator: new EnergyIntegrator({ maxGapMs, initialWh: saved?.chargeWh }),
       house: houseEnabled ? sensor(HOUSE_UUID_SUFFIX, this.#names.house, 'house') : undefined,
+      lock,
+      chargeNow,
       houseIntegrator: new EnergyIntegrator({ maxGapMs, initialWh: saved?.houseWh }),
       smoother: new HouseSmoother(),
       retired,
@@ -542,9 +651,14 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
       // Written before the old accessories are removed: their cached total is then gone
       this.#energyStore?.flush(true);
     }
-    const entries: [BridgedAccessory, EnergyIntegrator][] = [[energy.charger, energy.integrator]];
+    const entries: [BridgedAccessory, EnergyIntegrator | undefined][] = [[energy.charger, energy.integrator]];
     if (energy.house !== undefined) {
       entries.push([energy.house, energy.houseIntegrator]);
+    }
+    for (const tile of [energy.lock, energy.chargeNow]) {
+      if (tile !== undefined) {
+        entries.push([tile, undefined]);
+      }
     }
     await Promise.all(entries.map(([accessory, integrator]) => this.#registerOne(matter, chargerName, accessory, integrator).catch((error: unknown) => {
       this.log.warn(`${chargerName}: Matter accessory "${accessory.displayName}" could not be registered (${describeError(error)})`);
@@ -562,18 +676,21 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
     }
   }
 
-  async #registerOne(matter: MatterLike, chargerName: string, accessory: BridgedAccessory, integrator: EnergyIntegrator): Promise<void> {
+  /** `integrator`: the energy total of a measuring accessory; undefined for the lock and Charge now tiles */
+  async #registerOne(matter: MatterLike, chargerName: string, accessory: BridgedAccessory, integrator: EnergyIntegrator | undefined): Promise<void> {
     const cached = this.#matterCache.has(accessory.uuid);
     // Registered on every start, cached or not: handlers are not cached by Homebridge
     await matter.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory.definition()]);
-    if (cached) {
+    if (cached && integrator !== undefined) {
       // The counter never goes back: keep the larger of the saved file and Homebridge's cached state
       const cachedWh = await this.#cachedEnergyWh(matter, accessory.uuid);
       if (cachedWh !== undefined) {
         integrator.raiseTo(cachedWh);
       }
     }
-    accessory.raiseEnergyWh(integrator.totalWh);
+    if (integrator !== undefined) {
+      accessory.raiseEnergyWh(integrator.totalWh);
+    }
     accessory.markRegistered();
     this.log.info(`${chargerName}: Matter accessory "${accessory.displayName}" ${cached ? 'restored from cache' : 'created'}`);
   }
@@ -619,6 +736,9 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
     } else {
       energy.house?.update(matterHouseValues(houseW), houseIntegrator.totalWh);
     }
+    // Follow the value read, also when the V2C app or the charger's button changes it
+    energy.lock?.update(state.disabled);
+    energy.chargeNow?.update(chargeNowValue(state.timerEnabled));
     this.#armStaleTimer(binding, energy);
   }
 
@@ -654,8 +774,8 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
   }
 
   /**
-   * Publishes "no measurement" and "unreachable" as soon as the last reading is stale (3 intervals), not only
-   * at the next failed read: during a backoff the next attempt may come much later (observed in the 0.1.0 test).
+   * Publishes "no measurement" and "unreachable" as soon as the last reading is stale (staleAfterMs, the same
+   * threshold as the HomeKit tiles), not only at the next failed read, which may still be in flight then.
    */
   #armStaleTimer(binding: Binding, energy: EnergyBinding): void {
     const scheduler = this.#scheduler;
@@ -665,7 +785,7 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
     energy.staleTimer = scheduler.setTimeout(() => {
       energy.staleTimer = undefined;
       this.#onPollFailure(binding);
-    }, STALE_AFTER_INTERVALS * this.#intervalMs + 1);
+    }, staleAfterMs(this.#intervalMs) + 1);
   }
 
   /** Binds the configured charger to the accessory of its UUID, creating it if needed. */
@@ -717,7 +837,8 @@ export class V2CTrydanPlatform implements DynamicPlatformPlugin {
       return;
     }
     const energies = active.flatMap((binding) => (binding.energy === undefined ? [] : [binding.energy]));
-    const kept = new Set(energies.flatMap((energy) => [energy.charger.uuid, ...(energy.house === undefined ? [] : [energy.house.uuid])]));
+    const kept = new Set(energies.flatMap((energy) => [energy.charger, energy.house, energy.lock, energy.chargeNow]
+      .flatMap((accessory) => (accessory === undefined ? [] : [accessory.uuid]))));
     const replaced = new Map(energies.flatMap((energy) => energy.retired.map((entry) => [entry.uuid, entry] as const)));
     const stale = [...this.#matterCache.values()].filter((accessory) => !kept.has(accessory.UUID));
     if (stale.length === 0) {

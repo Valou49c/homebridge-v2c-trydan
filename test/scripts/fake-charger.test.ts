@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import type { Server } from 'node:http';
 
 import {
-  CYCLE_CONNECTED_MS, CYCLE_UNPLUGGED_MS, FAKE_CHARGER_COMMANDS, FakeCharger, HOUSE_LAG_MS, HOUSE_MAX_W, HOUSE_MIN_W, HOUSE_STEP_W, LISTEN_HOST, MAX_POWER_W,
-  PAUSE_LAG_MS, RAMP_MS, RESUME_DELAY_MS, houseBaseW, parseArgs, startFakeCharger,
+  CYCLE_CONNECTED_MS, CYCLE_UNPLUGGED_MS, FAKE_CHARGER_COMMANDS, FLAKY_DROP_DELAY_MS, FLAKY_DROP_PROBABILITY, FLAKY_MAX_DELAY_MS, FakeCharger,
+  HOUSE_LAG_MS, HOUSE_MAX_W, HOUSE_MIN_W, HOUSE_STEP_W, LISTEN_HOST, MAX_POWER_W, PAUSE_LAG_MS, RAMP_MS, RESUME_DELAY_MS, SCENARIOS, flakyDelayMs,
+  houseBaseW, parseArgs, startFakeCharger,
 } from '../../scripts/lib/fake-charger.mjs';
 import { housePowerW } from '../../src/energy/housePower.js';
-import { confirmPaused } from '../../src/v2c/confirmPaused.js';
-import { LocalV2cClient } from '../../src/v2c/localClient.js';
+import { confirmFlag, confirmPaused } from '../../src/v2c/confirmPaused.js';
+import { TimeoutError } from '../../src/v2c/errors.js';
+import { DEFAULT_TIMEOUT_MS, LocalV2cClient } from '../../src/v2c/localClient.js';
 import { parseRealTimeData } from '../../src/v2c/parseRealTimeData.js';
 import { ChargeState } from '../../src/v2c/types.js';
 
@@ -61,7 +63,7 @@ describe('scripts/lib/fake-charger.mjs: alerts typed in its terminal', () => {
 
 describe('scripts/lib/fake-charger.mjs: simulation', () => {
   it('payloads parse with the plugin parser, without warnings', () => {
-    for (const scenario of ['cycle', 'direct', 'idle', 'connected', 'charging', 'paused']) {
+    for (const scenario of ['cycle', 'direct', 'idle', 'connected', 'charging', 'paused', 'flaky']) {
       const reading = parseRealTimeData(new FakeCharger(scenario, 0).payload(0));
       assert.deepEqual(reading.warnings, [], scenario);
     }
@@ -135,6 +137,7 @@ describe('scripts/lib/fake-charger.mjs: simulation', () => {
     assert.deepEqual(parseArgs([]), { port: 8080, scenario: 'cycle' });
     assert.deepEqual(parseArgs(['--port', '18080', '--scenario', 'paused']), { port: 18080, scenario: 'paused' });
     assert.deepEqual(parseArgs(['--scenario', 'direct']), { port: 8080, scenario: 'direct' });
+    assert.deepEqual(parseArgs(['--scenario', 'flaky']), { port: 8080, scenario: 'flaky' });
     const invalid = [
       ['--port', '80'], ['--port', '0'], ['--port', '70000'], ['--port', 'x'], ['--scenario', 'other'], ['--host', '203.0.113.50'], ['203.0.113.50'],
     ];
@@ -170,13 +173,90 @@ describe('scripts/lib/fake-charger.mjs: server', () => {
     assert.equal(confirmation.confirmed, true);
   });
 
-  it('other keywords are refused (403) and change nothing; other paths 404; other methods 405', async () => {
+  it('Locked and Timer writes set the field only (no simulated interaction); the client confirms them by read-back', async () => {
+    const { port, charger } = await start('charging');
+    const client = new LocalV2cClient({ host: `127.0.0.1:${port}`, allowWrites: true, timeoutMs: 2000 });
+    const sleep = async () => undefined;
+    const before = charger.payload(Date.now());
+    assert.equal((await client.setLocked(true)).status, 200);
+    assert.equal((await confirmFlag(() => client.getRealTimeData({ fresh: true }), 'disabled', true, { sleep })).confirmed, true);
+    assert.equal((await client.setTimer(true)).status, 200);
+    const reading = await client.getRealTimeData({ fresh: true });
+    assert.deepEqual({ disabled: reading.state.disabled, timer: reading.state.timerEnabled }, { disabled: true, timer: true });
+    // Nothing else changes: still charging, not paused
+    const after = charger.payload(Date.now());
+    assert.deepEqual([after.ChargeState, after.Paused], [before.ChargeState, before.Paused]);
+    assert.ok(Number(after.ChargePower) > 0);
+    await client.setLocked(false);
+    await client.setTimer(false);
+    assert.deepEqual([charger.payload(Date.now()).Locked, charger.payload(Date.now()).Timer], [0, 0]);
+  });
+
+  it('other keywords or values are refused (403) and change nothing; other paths 404; other methods 405', async () => {
     const { port, charger } = await start('charging');
     const base = `http://127.0.0.1:${port}`;
     assert.equal((await fetch(`${base}/write/Intensity=6`)).status, 403);
     assert.equal((await fetch(`${base}/write/Paused=2`)).status, 403);
+    for (const path of ['Locked=2', 'Timer=-1', 'Locked=', 'Timer=1%200', 'locked=1']) {
+      assert.equal((await fetch(`${base}/write/${path}`)).status, 403, path);
+    }
+    assert.deepEqual([charger.payload(Date.now()).Locked, charger.payload(Date.now()).Timer], [0, 0]);
     assert.equal((await fetch(`${base}/read/Paused`)).status, 404);
     assert.equal((await fetch(`${base}/RealTimeData`, { method: 'POST' })).status, 405);
     assert.equal(charger.payload(Date.now()).Paused, 0);
+  });
+});
+
+describe('scripts/lib/fake-charger.mjs: flaky scenario', () => {
+  it('is a known scenario; same states as cycle', () => {
+    assert.ok(SCENARIOS.includes('flaky'));
+    const flaky = new FakeCharger('flaky', 0);
+    const cycle = new FakeCharger('cycle', 0);
+    for (const at of [0, CYCLE_UNPLUGGED_MS + 1, CYCLE_UNPLUGGED_MS + CYCLE_CONNECTED_MS + 60_000]) {
+      assert.deepEqual(flaky.payload(at), cycle.payload(at), String(at));
+    }
+  });
+
+  it('delays: half of the requests after 10 s (beyond the plugin timeout), the others after 0 to 4.5 s', () => {
+    assert.equal(FLAKY_DROP_PROBABILITY, 0.5);
+    assert.equal(FLAKY_DROP_DELAY_MS, 10_000);
+    assert.equal(FLAKY_MAX_DELAY_MS, 4_500);
+    assert.ok(FLAKY_DROP_DELAY_MS > DEFAULT_TIMEOUT_MS);
+    const sequence = (values: number[]) => () => values.shift() ?? 0;
+    assert.equal(flakyDelayMs(sequence([0.49])), 10_000);
+    assert.equal(flakyDelayMs(sequence([0.5, 0])), 0);
+    assert.equal(flakyDelayMs(sequence([0.9, 0.5])), 2_250);
+    assert.equal(flakyDelayMs(sequence([0.99, 0.9999])), 4_500);
+    let dropped = 0;
+    for (let i = 0; i < 2000; i++) {
+      const delay = flakyDelayMs(Math.random);
+      assert.ok(delay === FLAKY_DROP_DELAY_MS || (delay >= 0 && delay <= FLAKY_MAX_DELAY_MS), String(delay));
+      dropped += delay === FLAKY_DROP_DELAY_MS ? 1 : 0;
+    }
+    assert.ok(dropped > 800 && dropped < 1200, `about half dropped, got ${dropped}`);
+  });
+
+  it('server: a dropped request times out on the client and a write is then not applied; a fast one answers', async () => {
+    const random = { values: [] as number[] };
+    const delays: number[] = [];
+    // Injected wait: the long delay waits for real only a little longer than the client timeout of this test
+    const started = await startFakeCharger({
+      port: 0, scenario: 'flaky', random: () => random.values.shift() ?? 0.9,
+      wait: (ms) => {
+        delays.push(ms);
+        return new Promise((resolve) => setTimeout(resolve, ms === FLAKY_DROP_DELAY_MS ? 300 : 0));
+      },
+    });
+    servers.push(started.server);
+    const client = new LocalV2cClient({ host: `127.0.0.1:${started.port}`, allowWrites: true, timeoutMs: 100 });
+    random.values.push(0.1);
+    await assert.rejects(client.getRealTimeData(), (error: unknown) => error instanceof TimeoutError);
+    random.values.push(0.6, 0);
+    assert.equal((await client.getRealTimeData()).deviceId, 'FAKE_CHARGER_1');
+    random.values.push(0.1);
+    await assert.rejects(client.setPaused(true), (error: unknown) => error instanceof TimeoutError);
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    assert.equal(started.charger.payload(Date.now()).Paused, 0, 'the client gave up: not applied');
+    assert.deepEqual(delays, [FLAKY_DROP_DELAY_MS, 0, FLAKY_DROP_DELAY_MS]);
   });
 });

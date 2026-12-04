@@ -21,6 +21,13 @@ export interface AlertOptions {
   clampUsed: boolean;
   /** enableControl: the disabled warning says that commands are refused */
   control: boolean;
+  /**
+   * enableLockControl: Locked is a command, a locked charger a normal state (ADR 0004): its transitions are logged at
+   * info ("charger locked", "charger unlocked") instead of the warning
+   */
+  lockControl?: boolean;
+  /** enableScheduleControl: the Locked line says that Charge now is refused too */
+  chargeNow?: boolean;
   /** showSchedule: schedule transitions at info, otherwise debug */
   scheduleShown: boolean;
 }
@@ -65,10 +72,16 @@ export class AlertTracker {
 
     const { disabled } = state;
     if (disabled !== undefined) {
+      const { control, lockControl, chargeNow } = this.#options;
+      const names = [...(control ? ['pause', 'resume'] : []), ...(chargeNow === true ? ['Charge now'] : [])];
+      const refused = names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1) ?? ''}`;
+      const refusedText = refused === '' ? '' : `; ${refused} commands are refused`;
       if (disabled && this.#disabled !== true) {
-        lines.push({ level: 'warn', message: `charger disabled (Locked)${this.#options.control ? '; pause and resume commands are refused' : ''}` });
+        lines.push(lockControl === true
+          ? { level: 'info', message: `charger locked (Locked)${refusedText}` }
+          : { level: 'warn', message: `charger disabled (Locked)${refusedText}` });
       } else if (!disabled && this.#disabled === true) {
-        lines.push({ level: 'info', message: 'charger enabled again' });
+        lines.push({ level: 'info', message: lockControl === true ? 'charger unlocked' : 'charger enabled again' });
       }
       this.#disabled = disabled;
     }

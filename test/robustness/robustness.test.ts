@@ -1,5 +1,5 @@
 // Robustness review: charger restarts around a command, long outages, partial or foreign
-// RealTimeData during a command, onGet during a long backoff, and nothing that grows per reading.
+// RealTimeData during a command, onGet during an outage, and nothing that grows per reading.
 // Simulated clock, fake charger: no network.
 
 import { describe, it } from 'node:test';
@@ -9,7 +9,7 @@ import type { PlatformConfig } from 'homebridge';
 
 import { CONTROL_SUBTYPE, PLUGGED_SUBTYPE } from '../../src/homekit/chargerAccessory.js';
 import { V2CTrydanPlatform } from '../../src/platform.js';
-import { ChargerPoller, MAX_BACKOFF_MS } from '../../src/polling/poller.js';
+import { ChargerPoller, MIN_STALE_AFTER_MS } from '../../src/polling/poller.js';
 import type { PollerLogger } from '../../src/polling/poller.js';
 import { PLATFORM_NAME } from '../../src/settings.js';
 import { NetworkError } from '../../src/v2c/errors.js';
@@ -68,7 +68,7 @@ describe('Robustness: the charger restarts during a command', () => {
     await assert.rejects(writeCharacteristic(outlet(), C.On, false), NO_RESPONSE);
     assert.equal(await readCharacteristic(outlet(), C.On), true, 'cached value shown again');
     assert.ok(at('warn').some((line) => line.startsWith('Garage: pause failed (') && line.endsWith('); not retried')));
-    await clock.advance(10_000);
+    await clock.advance(MIN_STALE_AFTER_MS + 10_000);
     assert.ok(at('warn').some((line) => line.startsWith('Garage: charger unreachable, now offline')));
     charger.writeError = undefined;
     charger.offline = false; // restarted, nothing applied
@@ -129,7 +129,7 @@ describe('Robustness: the charger restarts during a command', () => {
 });
 
 describe('Robustness: long network outage (more than one hour)', () => {
-  it('backoff capped at 5 min, a single timer at any time, one warning, clean return', async () => {
+  it('one attempt per interval, a single timer at any time, one warning, clean return', async () => {
     const { at, clock, charger, launch, plugged } = setup();
     await launch();
     const readsBefore = charger.reads;
@@ -139,29 +139,31 @@ describe('Robustness: long network outage (more than one hour)', () => {
       assert.equal(clock.pending, 1, `exactly one pending timer at minute ${minute}`);
     }
     const outageReads = charger.reads - readsBefore;
-    assert.ok(outageReads <= 30, `about one read per 5 min, got ${outageReads}`);
-    assert.ok(Math.max(...clock.delays) <= MAX_BACKOFF_MS);
+    assert.equal(outageReads, 720, 'one read every 10 s, no backoff');
+    assert.ok(clock.delays.every((delay) => delay === 0 || delay === INTERVAL || delay > MIN_STALE_AFTER_MS), 'no backoff delay');
     assert.equal(at('warn').filter((line) => line.includes('now offline')).length, 1);
     await assert.rejects(readCharacteristic(plugged(), C.OccupancyDetected), NO_RESPONSE);
 
     charger.offline = false;
-    await clock.advance(MAX_BACKOFF_MS);
+    await clock.advance(INTERVAL);
     assert.deepEqual(at('info').filter((line) => line === 'Garage: charger back online'), ['Garage: charger back online']);
     const delaysAfter = clock.delays.length;
     await clock.advance(30_000);
-    assert.deepEqual(clock.delays.slice(delaysAfter), [INTERVAL, INTERVAL, INTERVAL], 'normal interval again');
+    assert.deepEqual(clock.delays.slice(delaysAfter), [INTERVAL, INTERVAL, INTERVAL], 'normal interval');
     assert.equal(await readCharacteristic(plugged(), C.OccupancyDetected), C.OccupancyDetected.OCCUPANCY_DETECTED);
     assert.equal(clock.pending, 1);
   });
 });
 
-describe('Robustness: onGet during a long backoff', () => {
-  it('values while fresh, "No Response" beyond 3 intervals (sensors and outlet), commands refused, values again once back', async () => {
+describe('Robustness: onGet during an outage', () => {
+  it('values while fresh, "No Response" beyond 90 s (sensors and outlet), commands refused, values again once back', async () => {
     const { clock, charger, launch, outlet, plugged } = setup();
     await launch();
     charger.offline = true;
-    await clock.advance(3 * INTERVAL);
-    assert.equal(await readCharacteristic(plugged(), C.OccupancyDetected), C.OccupancyDetected.OCCUPANCY_DETECTED, 'exactly 3 intervals: still fresh');
+    await clock.advance(3 * INTERVAL + 1);
+    assert.equal(await readCharacteristic(plugged(), C.OccupancyDetected), C.OccupancyDetected.OCCUPANCY_DETECTED, 'beyond 3 intervals: still shown');
+    await clock.advance(MIN_STALE_AFTER_MS - 3 * INTERVAL - 1);
+    assert.equal(await readCharacteristic(plugged(), C.OccupancyDetected), C.OccupancyDetected.OCCUPANCY_DETECTED, 'exactly 90 s: still fresh');
     await clock.advance(1);
     await assert.rejects(readCharacteristic(plugged(), C.OccupancyDetected), NO_RESPONSE);
     await assert.rejects(readCharacteristic(outlet(), C.On), NO_RESPONSE);
@@ -171,9 +173,21 @@ describe('Robustness: onGet during a long backoff', () => {
     await assert.rejects(writeCharacteristic(outlet(), C.On, false), NO_RESPONSE);
     assert.deepEqual(charger.writes, []);
     charger.offline = false;
-    await clock.advance(MAX_BACKOFF_MS);
+    await clock.advance(INTERVAL);
     assert.equal(await readCharacteristic(plugged(), C.OccupancyDetected), C.OccupancyDetected.OCCUPANCY_DETECTED);
     assert.equal(await readCharacteristic(outlet(), C.On), true);
+  });
+
+  it('a charger answering one read in two never shows "No Response" and logs no warning', async () => {
+    const { at, clock, charger, launch, plugged } = setup();
+    await launch();
+    for (let i = 0; i < 90; i++) {
+      charger.offline = i % 2 === 0;
+      await clock.advance(INTERVAL);
+      assert.equal(await readCharacteristic(plugged(), C.OccupancyDetected), C.OccupancyDetected.OCCUPANCY_DETECTED);
+    }
+    assert.deepEqual(at('warn'), []);
+    assert.ok(!at('info').includes('Garage: charger back online'));
   });
 });
 

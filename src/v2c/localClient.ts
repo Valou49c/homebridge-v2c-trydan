@@ -1,24 +1,29 @@
-// Client of the Trydan local HTTP API (ADR 0001, ADR 0002). It logs nothing and does not depend
+// Client of the Trydan local HTTP API (ADR 0001, ADR 0002, ADR 0004). It logs nothing and does not depend
 // on Homebridge: it returns data or typed errors. Two kinds of request only:
 // - read: GET http://<host>/RealTimeData
 // - write (only when constructed with allowWrites): the allowlisted keywords and values below.
+// setLocked and setTimer exist for the supervised real test only: the plugin never calls them while ADR 0004 is
+// not accepted (enforced by test/v2c/guard.test.ts). The plugin's only write is setPaused.
 
 import { HttpStatusError, InvalidPayloadError, NetworkError, TimeoutError, V2cError, WriteDisabledError } from './errors.js';
 import { parseRealTimeData } from './parseRealTimeData.js';
 import type { RealTimeReading } from './types.js';
 
-export const DEFAULT_TIMEOUT_MS = 5000;
+/** Reads and writes. 8 s: a slow charger often answers in 3 to 5 s (ADR 0005); below HAP's 9 s onSet limit */
+export const DEFAULT_TIMEOUT_MS = 8000;
 export const MAX_BODY_BYTES = 64 * 1024;
 const REALTIME_PATH = '/RealTimeData';
 // The only write path prefix allowed in src/ (enforced by test/v2c/guard.test.ts)
 const WRITE_PREFIX = '/write/';
 
 /**
- * Hard-coded, frozen allowlist of writable keywords and values (ADR 0002).
- * Only Paused, 0 (resume) or 1 (pause).
+ * Hard-coded, frozen allowlist of writable keywords and values (ADR 0002, ADR 0004).
+ * Paused 0 (resume) or 1 (pause); Locked 0 (enabled) or 1 (disabled); Timer 0 (schedule off) or 1 (schedule on).
  */
 export const WRITE_ALLOWLIST = Object.freeze({
   Paused: Object.freeze([0, 1] as const),
+  Locked: Object.freeze([0, 1] as const),
+  Timer: Object.freeze([0, 1] as const),
 });
 
 type WritableKeyword = keyof typeof WRITE_ALLOWLIST;
@@ -138,6 +143,30 @@ export class LocalV2cClient {
       return Promise.reject(new TypeError('paused must be a boolean'));
     }
     return this.#write('Paused', paused ? 1 : 0);
+  }
+
+  /**
+   * Disables (true) or enables (false) the charger: GET WRITE_PREFIX + "Locked=1" or "Locked=0" (ADR 0004).
+   * Supervised real test only: never called by the plugin while ADR 0004 is not accepted. Same contract as
+   * setPaused: one request, no retry, confirm by reading RealTimeData (confirmFlag 'disabled').
+   */
+  setLocked(locked: boolean): Promise<WriteResult> {
+    if (typeof locked !== 'boolean') {
+      return Promise.reject(new TypeError('locked must be a boolean'));
+    }
+    return this.#write('Locked', locked ? 1 : 0);
+  }
+
+  /**
+   * Enables (true) or disables (false) the charging schedule: GET WRITE_PREFIX + "Timer=1" or "Timer=0" (ADR 0004).
+   * Supervised real test only: never called by the plugin while ADR 0004 is not accepted. Same contract as
+   * setPaused: one request, no retry, confirm by reading RealTimeData (confirmFlag 'timerEnabled').
+   */
+  setTimer(enabled: boolean): Promise<WriteResult> {
+    if (typeof enabled !== 'boolean') {
+      return Promise.reject(new TypeError('enabled must be a boolean'));
+    }
+    return this.#write('Timer', enabled ? 1 : 0);
   }
 
   async #write(keyword: WritableKeyword, value: number): Promise<WriteResult> {

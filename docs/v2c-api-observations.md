@@ -95,13 +95,15 @@ tested with simulated readings only.
 - `SlaveError` not `0` (clamp meter error): a warning in the log (for `04` waiting Wi-Fi and `05` waiting
   communication, only after 60 s), an info line when back to `0`, at debug level only without `enableHousePower`.
   "House" shows "No Response" and counts no energy meanwhile: the value of `HousePower` during an error is unknown.
-- `Locked` `1` (charger disabled): a warning, a fault on the two HomeKit sensors, pause and resume refused.
+- `Locked` `1` (charger disabled): a warning, a fault on the two HomeKit sensors, pause and resume refused (since
+  0.7.0, with `enableLockControl`: an info line and no fault).
 - `ChargeState` `4`, `5`, `6`: a warning and a fault on the two HomeKit sensors; with `6` the vehicle stays plugged in.
 - `Timer`: the optional sensor "Charging scheduled" (`showSchedule`).
 
 ## Writes
 
-Policy: [ADR 0002](adr/0002-write-policy.md) (only `Paused` 0/1, read-back confirmation, no retry).
+Policy: [ADR 0002](adr/0002-write-policy.md) (`Paused` 0/1, read-back confirmation, no retry), extended by
+[ADR 0004](adr/0004-lock-and-schedule-writes.md) (`Locked` and `Timer` 0/1, since 0.7.0).
 
 | Question | `Paused=1` (pause) | `Paused=0` (resume) | Certainty |
 | --- | --- | --- | --- |
@@ -116,9 +118,24 @@ Policy: [ADR 0002](adr/0002-write-policy.md) (only `Paused` 0/1, read-back confi
 
 The plugin still confirms every write by reading the charger back.
 
+### Lock and schedule writes (`Locked`, `Timer`), 2026-11-29
+
+Tested on a real charger, firmware 2.5.2.30, before the plugin exposed them; details in
+[ADR 0004](adr/0004-lock-and-schedule-writes.md), section "Observations".
+
+| Write | Effect | Certainty |
+| --- | --- | --- |
+| `Locked=1` / `Locked=0` | 200 `OK`, confirmed at the first read-back; LED red while locked | Observed |
+| `Locked=1` while charging | the charge stops within 5 s, state 1, `Paused` 0, setpoint 0 | Observed |
+| `Locked=0` after that, `Timer` 0 | the charge resumes by itself, full power at about 10 s | Observed |
+| `Timer=0`, vehicle plugged in outside the range | **a charge starts** (about 30 s, then the full current) | Observed |
+| `Timer=1` while charging outside the range | **the charge stops at once**, `Paused` 0 | Observed |
+| `Timer` in the V2C app | not shown: its schedule and range stay as they were | Observed |
+| Persistence of `Locked` and `Timer` after a charger restart | unknown | Not tested |
+
 ### Schedule (`Timer`) and manual actions
 
-The plugin **never writes `Timer`**. What is established:
+Since 0.7.0 the plugin writes `Timer` only through "Charge now" (`enableScheduleControl`). What is established:
 
 | Action | Effect on `Paused` | Effect on `Timer` | Certainty |
 | --- | --- | --- | --- |
@@ -129,6 +146,7 @@ The plugin **never writes `Timer`**. What is established:
 | `Paused` written by the plugin, `Timer` `1`, vehicle disconnected | follows the write | unchanged | Observed |
 | Same, vehicle connected | unknown | unknown | Not tested |
 | Unplugging after a stop with the button | **stays `1`** until an explicit resume | | Observed |
+| Stop of a forced charge from the **V2C app** | **goes to `1`** | **goes to `1`** | Observed |
 
 ## Home app behaviour (iOS 27.2.1)
 
@@ -146,6 +164,7 @@ The plugin **never writes `Timer`**. What is established:
 | --- | --- |
 | 2.5.1 | Fixtures `local/realtime.disconnected.json`, `connected` and `charging`. |
 | 2.5.2 | `RealTimeData` unchanged; fixtures `local/realtime.paused.json` and `resumed-ramping` (derived from the write test, not raw captures). |
+| 2.5.2.30 | `Locked` and `Timer` write tests (2026-11-29); `RealTimeData` unchanged. |
 
 The V2C sheet targets firmware 2.4.4 and states that `RealTimeData` is available from 2.1.16. The parser tolerates
 firmware variations by design: only six documented fields are required, others are optional, unknown fields are

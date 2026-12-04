@@ -1,7 +1,7 @@
 // Plugin configuration (ADR 0001: local HTTP, no API key).
 // { "platform": "V2CTrydan", "name": "V2C Trydan", "language": "en",
-//   "chargers": [ { "name": "Garage", "host": "<charger-ip>", "enableControl": false, "enableEnergy": false,
-//                   "enableHousePower": false, "showSchedule": false } ],
+//   "chargers": [ { "name": "Garage", "host": "<charger-ip>", "enableControl": false, "enableLockControl": false,
+//                   "enableScheduleControl": false, "enableEnergy": false, "enableHousePower": false, "showSchedule": false } ],
 //   "pollIntervalSeconds": 10 }
 
 import { DEFAULT_LANGUAGE, isLanguage } from './i18n.js';
@@ -18,6 +18,10 @@ export interface ChargerConfig {
   host: string;
   /** Allows HomeKit to pause and resume the charge (ADR 0002). False by default. */
   enableControl: boolean;
+  /** Adds the lock "Charger lock" (Locked, ADR 0004). False by default. */
+  enableLockControl: boolean;
+  /** Adds the switch "Charge now" (Timer inverted: on = Timer 0, ADR 0004). False by default. */
+  enableScheduleControl: boolean;
   /** Exposes the charging power and energy over Matter (needs Matter on the bridge). False by default. */
   enableEnergy: boolean;
   /**
@@ -88,6 +92,8 @@ function parseCharger(raw: unknown, index: number, errors: V2cConfigError[]): Ch
 
   // Optional flags: anything but true/false is reported and treated as false
   const enableControl = parseFlag(raw.enableControl, `${path}.enableControl`, errors);
+  const enableLockControl = parseFlag(raw.enableLockControl, `${path}.enableLockControl`, errors);
+  const enableScheduleControl = parseFlag(raw.enableScheduleControl, `${path}.enableScheduleControl`, errors);
   const enableEnergy = parseFlag(raw.enableEnergy, `${path}.enableEnergy`, errors);
   const enableHousePower = parseFlag(raw.enableHousePower, `${path}.enableHousePower`, errors);
   const showSchedule = parseFlag(raw.showSchedule, `${path}.showSchedule`, errors);
@@ -95,7 +101,9 @@ function parseCharger(raw: unknown, index: number, errors: V2cConfigError[]): Ch
   if (!valid || typeof name !== 'string' || typeof host !== 'string') {
     return undefined;
   }
-  return { name: name.trim(), host: host.trim(), enableControl, enableEnergy, enableHousePower, showSchedule };
+  return {
+    name: name.trim(), host: host.trim(), enableControl, enableLockControl, enableScheduleControl, enableEnergy, enableHousePower, showSchedule,
+  };
 }
 
 

@@ -1,8 +1,12 @@
-// Read-back confirmation of a Paused write (ADR 0002): a 2xx write answer does not prove that the
+// Read-back confirmation of a write (ADR 0002, ADR 0004): a 2xx write answer does not prove that the
 // charger applied it; only a RealTimeData reading showing the expected value does.
-// Shared by the plugin (pause controller) and the supervised test script.
+// confirmPaused is used by the plugin (command controller) and the supervised pause script; confirmFlag on
+// 'disabled' (Locked) and 'timerEnabled' (Timer) by the supervised lock and schedule script only.
 
-import type { RealTimeReading } from './types.js';
+import type { ChargerState, RealTimeReading } from './types.js';
+
+/** Normalized flags that a write can set: paused (Paused), disabled (Locked), timerEnabled (Timer) */
+export type ConfirmableFlag = 'paused' | 'disabled' | 'timerEnabled';
 
 /** One immediate read, then up to 3 more reads 2 s apart. */
 export const CONFIRM_EXTRA_READS = 3;
@@ -30,11 +34,13 @@ export interface ConfirmResult {
 const defaultSleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 /**
- * Reads RealTimeData until `paused` equals `expected`: immediately, then up to `extraReads` times
- * every `intervalMs`. Never writes, never throws: read errors count as attempts.
+ * Reads RealTimeData until `flag` equals `expected`: immediately, then up to `extraReads` times
+ * every `intervalMs`. Never writes, never throws: read errors count as attempts. An absent or
+ * unexpected value (undefined) never confirms.
  */
-export async function confirmPaused(
+export async function confirmFlag(
   read: () => Promise<RealTimeReading>,
+  flag: ConfirmableFlag,
   expected: boolean,
   options: ConfirmOptions = {},
 ): Promise<ConfirmResult> {
@@ -52,7 +58,8 @@ export async function confirmPaused(
       const reading = await read();
       result.reads++;
       result.lastReading = reading;
-      if (reading.state.paused === expected) {
+      const value: ChargerState[ConfirmableFlag] = reading.state[flag];
+      if (value === expected) {
         result.confirmed = true;
         return result;
       }
@@ -61,4 +68,13 @@ export async function confirmPaused(
     }
   }
   return result;
+}
+
+/** confirmFlag on `paused`. */
+export function confirmPaused(
+  read: () => Promise<RealTimeReading>,
+  expected: boolean,
+  options: ConfirmOptions = {},
+): Promise<ConfirmResult> {
+  return confirmFlag(read, 'paused', expected, options);
 }

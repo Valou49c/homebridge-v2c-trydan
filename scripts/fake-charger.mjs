@@ -17,7 +17,7 @@ const { port, charger } = await startFakeCharger({
 });
 process.stdout.write(`Fake charger (${args.scenario}) on http://${LISTEN_HOST}:${port}/RealTimeData; plugin host "${LISTEN_HOST}:${port}"\n`);
 process.stdout.write(`${FAKE_CHARGER_COMMANDS}\n`);
-// Alerts typed in this terminal (no network surface: the HTTP server is unchanged)
+// Alerts typed in this terminal (the HTTP server also accepts the Locked and Timer writes, field only)
 createInterface({ input: process.stdin }).on('line', (line) => {
   const answer = charger.command(line);
   if (answer !== '') {

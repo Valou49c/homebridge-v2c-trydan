@@ -3,7 +3,7 @@
   "pluginType": "platform",
   "singular": true,
   "strictValidation": false,
-  "headerDisplay": "Reads the V2C Trydan charger over the local network (no cloud, no account, no API key). Read-only unless you allow pause and resume for a charger; pausing and resuming is then the only change it can make. See the README for the HomeKit and Matter accessories.",
+  "headerDisplay": "Independent, unofficial community project; not affiliated with or endorsed by V2C. Reads the V2C Trydan charger over the local network (no cloud, no account, no API key). Read-only unless you enable controls for a charger, one by one: pause and resume, \"Charger lock\", \"Charge now\"; these are then the only changes it can make. See the README for the HomeKit and Matter accessories.",
   "schema": {
     "type": "object",
     "required": [
@@ -69,6 +69,18 @@
               "default": false,
               "description": "Off by default: the plugin is strictly read-only. On: adds an outlet (\"Charging allowed\") that pauses (off) or resumes (on) the charge. Each command is confirmed by reading the charger back; no other setting is ever changed."
             },
+            "enableLockControl": {
+              "title": "Allow locking the charger from the Home app (\"Charger lock\")",
+              "type": "boolean",
+              "default": false,
+              "description": "Off by default. On: adds a lock (\"Charger lock\") that disables (locked) or enables (unlocked) the charger. Locking during a charge stops it within a few seconds; unlocking lets it resume by itself when nothing else holds it (observed). While the charger is locked, pause, resume and \"Charge now\" are refused. With energy over Matter, also a Matter lock. Each command is confirmed by reading the charger back."
+            },
+            "enableScheduleControl": {
+              "title": "Allow charging now, ignoring the schedule (\"Charge now\" switch)",
+              "type": "boolean",
+              "default": false,
+              "description": "Off by default. On: adds a switch (\"Charge now\"). On: the charger charges at once when a vehicle is plugged in (or as soon as it is), ignoring the schedule set in the V2C app, possibly at the peak rate. Off: it waits for the scheduled range. The schedule itself is never changed, and the V2C app does not show this setting. With energy over Matter, also a Matter outlet. Each command is confirmed by reading the charger back."
+            },
             "enableEnergy": {
               "title": "Show the charging power and energy in the Home app (needs Matter on the bridge)",
               "type": "boolean",
@@ -115,6 +127,8 @@
         "chargers[].name",
         "chargers[].host",
         "chargers[].enableControl",
+        "chargers[].enableLockControl",
+        "chargers[].enableScheduleControl",
         "chargers[].enableEnergy",
         "chargers[].enableHousePower",
         "chargers[].showSchedule"

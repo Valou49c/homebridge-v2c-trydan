@@ -62,8 +62,8 @@ describe('LocalV2cClient request', () => {
   });
 
   it('uses a 5 s default timeout', () => {
-    assert.equal(DEFAULT_TIMEOUT_MS, 5000);
-    assert.equal(new LocalV2cClient({ host: HOST }).timeoutMs, 5000);
+    assert.equal(DEFAULT_TIMEOUT_MS, 8000);
+    assert.equal(new LocalV2cClient({ host: HOST }).timeoutMs, 8000);
   });
 
   it('rejects an invalid timeout', () => {

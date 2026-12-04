@@ -10,6 +10,10 @@ export const OCCUPANCY_DETECTED = 1;
 /** Characteristic.StatusFault */
 export const NO_FAULT = 0;
 export const GENERAL_FAULT = 1;
+/** Characteristic.LockCurrentState (JAMMED, 2, is never used) and LockTargetState */
+export const LOCK_UNSECURED = 0;
+export const LOCK_SECURED = 1;
+export const LOCK_UNKNOWN = 3;
 
 export type OccupancyValue = typeof OCCUPANCY_NOT_DETECTED | typeof OCCUPANCY_DETECTED;
 export type StatusFaultValue = typeof NO_FAULT | typeof GENERAL_FAULT;
@@ -73,13 +77,13 @@ export function chargingValue(state: ChargingInputs): OccupancyValue {
 }
 
 /**
- * GENERAL_FAULT for Fault (4), Error (5) and VentilationRequired (6), and while the charger is disabled (`Locked` 1;
- * to be revisited if `Locked` ever becomes a command: a charger locked on purpose should not show a fault).
- * NO_FAULT otherwise; `disabled` undefined (absent or unexpected value) is no fault.
+ * GENERAL_FAULT for Fault (4), Error (5) and VentilationRequired (6), and while the charger is disabled (`Locked` 1)
+ * unless `lockIsFault` is false (enableLockControl: a charger locked on purpose from its lock tile is no fault,
+ * ADR 0004). NO_FAULT otherwise; `disabled` undefined (absent or unexpected value) is no fault.
  */
-export function statusFaultValue(state: ChargeState, disabled?: boolean): StatusFaultValue {
+export function statusFaultValue(state: ChargeState, disabled?: boolean, lockIsFault = true): StatusFaultValue {
   const fault = state === ChargeState.Fault || state === ChargeState.Error || state === ChargeState.VentilationRequired;
-  return fault || disabled === true ? GENERAL_FAULT : NO_FAULT;
+  return fault || (lockIsFault && disabled === true) ? GENERAL_FAULT : NO_FAULT;
 }
 
 /** "Charging scheduled": detected while Timer is 1; an unexpected value keeps the last known value (not detected if none). */
@@ -90,11 +94,11 @@ export function scheduledValue(timerEnabled: boolean | undefined, previous: Occu
   return timerEnabled ? OCCUPANCY_DETECTED : OCCUPANCY_NOT_DETECTED;
 }
 
-export function toHomeKitValues(state: SensorInputs, previous: HomeKitValues | undefined): HomeKitValues {
+export function toHomeKitValues(state: SensorInputs, previous: HomeKitValues | undefined, lockIsFault = true): HomeKitValues {
   return {
     vehicleConnected: vehicleConnectedValue(state.chargeState, previous?.vehicleConnected),
     charging: chargingValue(state),
-    statusFault: statusFaultValue(state.chargeState, state.disabled),
+    statusFault: statusFaultValue(state.chargeState, state.disabled, lockIsFault),
     scheduled: scheduledValue(state.timerEnabled, previous?.scheduled),
   };
 }
@@ -107,4 +111,14 @@ export function outletOnValue(paused: boolean | undefined): boolean | undefined 
 /** Outlet InUse: same rule as "Charging" (isActivelyCharging). */
 export function outletInUseValue(state: ChargingInputs): boolean {
   return isActivelyCharging(state);
+}
+
+/** LockCurrentState: SECURED while Locked is 1, UNSECURED while 0, UNKNOWN for an absent or unexpected value. */
+export function lockCurrentStateValue(disabled: boolean | undefined): typeof LOCK_UNSECURED | typeof LOCK_SECURED | typeof LOCK_UNKNOWN {
+  return disabled === undefined ? LOCK_UNKNOWN : disabled ? LOCK_SECURED : LOCK_UNSECURED;
+}
+
+/** "Charge now" On: Timer 0 (the charger does not wait for the schedule); undefined when `timerEnabled` is unknown. */
+export function chargeNowValue(timerEnabled: boolean | undefined): boolean | undefined {
+  return timerEnabled === undefined ? undefined : !timerEnabled;
 }

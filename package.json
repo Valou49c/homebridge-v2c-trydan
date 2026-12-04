@@ -2,14 +2,18 @@
   "name": "homebridge-v2c-trydan",
   "displayName": "V2C Trydan",
   "type": "module",
-  "version": "0.6.0",
-  "description": "Homebridge plugin for the V2C Trydan EV charger over the local network: plugged in and charging state, optional pause/resume, charging power and energy over Matter.",
+  "version": "0.7.0",
+  "description": "Unofficial, independent Homebridge plugin for the V2C Trydan EV charger over the local network: plugged in and charging state, optional pause/resume, charging power and energy over Matter.",
   "author": "Valou49c",
   "license": "Apache-2.0",
   "homepage": "https://github.com/Valou49c/homebridge-v2c-trydan#readme",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Valou49c/homebridge-v2c-trydan.git"
+  },
+  "funding": {
+    "type": "github",
+    "url": "https://github.com/sponsors/Valou49c"
   },
   "bugs": {
     "url": "https://github.com/Valou49c/homebridge-v2c-trydan/issues"

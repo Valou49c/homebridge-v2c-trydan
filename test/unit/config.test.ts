@@ -7,7 +7,10 @@ import { LANGUAGES } from '../../src/i18n.js';
 import { V2cConfigError } from '../../src/v2c/errors.js';
 
 const GARAGE = { name: 'Garage', host: '192.0.2.10' };
-const GARAGE_OUT = { ...GARAGE, enableControl: false, enableEnergy: false, enableHousePower: false, showSchedule: false };
+const GARAGE_OUT = {
+  ...GARAGE, enableControl: false, enableLockControl: false, enableScheduleControl: false, enableEnergy: false, enableHousePower: false,
+  showSchedule: false,
+};
 
 function errorsOf(raw: unknown): string[] {
   return parseConfig(raw).errors.map((error) => {
@@ -27,7 +30,7 @@ describe('parseConfig', () => {
     const result = parseConfig({ chargers: [{ name: '  Garage ', host: ' trydan.local ' }] });
     assert.deepEqual(result.config, {
       chargers: [{ name: 'Garage', host: 'trydan.local', enableControl: false, enableEnergy: false, enableHousePower: false,
-        showSchedule: false }],
+        showSchedule: false, enableLockControl: false, enableScheduleControl: false }],
       pollIntervalSeconds: DEFAULT_POLL_INTERVAL_S,
       language: 'en',
     });
@@ -74,7 +77,7 @@ describe('parseConfig', () => {
   it('duplicate hosts (case-insensitive): the first entry is kept', () => {
     const result = parseConfig({ chargers: [GARAGE, { name: 'Copy', host: '192.0.2.10' }, { name: 'B', host: 'Trydan' }, { name: 'C', host: 'trydan' }] });
     assert.deepEqual(result.config.chargers, [GARAGE_OUT, { name: 'B', host: 'Trydan', enableControl: false, enableEnergy: false, enableHousePower: false,
-      showSchedule: false }]);
+      showSchedule: false, enableLockControl: false, enableScheduleControl: false }]);
     assert.deepEqual(errorsOf({ chargers: [GARAGE, { name: 'Copy', host: '192.0.2.10' }] }), ['chargers[1].host DUPLICATE_HOST']);
   });
 
@@ -82,7 +85,7 @@ describe('parseConfig', () => {
     const second = { name: 'Carport', host: '192.0.2.11' };
     const result = parseConfig({ chargers: [GARAGE, { name: 'Bad', host: 'http://x' }, second] });
     assert.deepEqual(result.config.chargers, [GARAGE_OUT, { ...second, enableControl: false, enableEnergy: false, enableHousePower: false,
-      showSchedule: false }]);
+      showSchedule: false, enableLockControl: false, enableScheduleControl: false }]);
     assert.deepEqual(result.errors.map((error) => error.field), ['chargers[1].host']);
   });
 
@@ -154,6 +157,20 @@ describe('parseConfig', () => {
   });
 });
 
+describe('parseConfig: enableLockControl and enableScheduleControl', () => {
+  it('false by default, per charger, independent of enableControl; other types -> false with INVALID_TYPE', () => {
+    const result = parseConfig({ chargers: [{ ...GARAGE, enableLockControl: true }, { name: 'Carport', host: '192.0.2.11', enableScheduleControl: true }] });
+    assert.deepEqual(result.config.chargers.map((charger) => [charger.enableControl, charger.enableLockControl, charger.enableScheduleControl]),
+      [[false, true, false], [false, false, true]]);
+    for (const value of ['true', 1, null, {}]) {
+      const invalid = parseConfig({ chargers: [{ ...GARAGE, enableLockControl: value, enableScheduleControl: value }] });
+      assert.deepEqual([invalid.config.chargers[0]?.enableLockControl, invalid.config.chargers[0]?.enableScheduleControl], [false, false]);
+      assert.deepEqual(invalid.errors.map((error) => `${error.field} ${error.reason}`),
+        ['chargers[0].enableLockControl INVALID_TYPE', 'chargers[0].enableScheduleControl INVALID_TYPE']);
+    }
+  });
+});
+
 describe('parseConfig: showSchedule', () => {
   it('false by default, per charger; other types -> false with INVALID_TYPE', () => {
     assert.equal(parseConfig({ chargers: [GARAGE] }).config.chargers[0]?.showSchedule, false);
@@ -197,7 +214,7 @@ describe('config.schema.json', () => {
     };
     const properties = schema.schema.properties.chargers.items.properties;
     const flags = Object.keys(parseConfig({ chargers: [GARAGE] }).config.chargers[0] ?? {}).filter((key) => key !== 'name' && key !== 'host');
-    assert.deepEqual(flags, ['enableControl', 'enableEnergy', 'enableHousePower', 'showSchedule']);
+    assert.deepEqual(flags, ['enableControl', 'enableLockControl', 'enableScheduleControl', 'enableEnergy', 'enableHousePower', 'showSchedule']);
     const items = schema.layout.find((entry) => entry.key === 'chargers')?.items ?? [];
     for (const flag of flags) {
       assert.equal(properties[flag]?.type, 'boolean', flag);
@@ -205,6 +222,14 @@ describe('config.schema.json', () => {
       assert.ok(items.includes(`chargers[].${flag}`), flag);
     }
     assert.match(properties.enableHousePower?.condition?.functionBody ?? '', /enableEnergy === true/);
+  });
+
+  it('declares exactly these charger fields', () => {
+    const schema = JSON.parse(readFileSync(new URL('../../../config.schema.json', import.meta.url), 'utf8')) as {
+      schema: { properties: { chargers: { items: { properties: Record<string, unknown> } } } };
+    };
+    assert.deepEqual(Object.keys(schema.schema.properties.chargers.items.properties).sort(),
+      ['enableControl', 'enableEnergy', 'enableHousePower', 'enableLockControl', 'enableScheduleControl', 'host', 'name', 'showSchedule']);
   });
 
   it('declares language: a dropdown of exactly the parsed languages, en by default, in the layout', () => {
@@ -252,6 +277,15 @@ describe('config.schema.json', () => {
       assert.deepEqual(result.config.chargers, [], field);
       assert.deepEqual(result.errors.map((error) => `${error.field} ${error.reason}`), [`chargers[0].${field} MISSING`]);
     }
+  });
+
+  it('header: independence notice and the three controls', () => {
+    const schema = JSON.parse(readFileSync(new URL('../../../config.schema.json', import.meta.url), 'utf8')) as { headerDisplay: string };
+    assert.match(schema.headerDisplay, /not affiliated with or endorsed by V2C/);
+    for (const control of ['pause and resume', 'Charger lock', 'Charge now']) {
+      assert.ok(schema.headerDisplay.includes(control), control);
+    }
+    assert.doesNotMatch(schema.headerDisplay, /pausing and resuming is then the only change/);
   });
 
   it('titles and descriptions in English (no French left in the form)', () => {

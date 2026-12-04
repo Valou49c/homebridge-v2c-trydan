@@ -6,7 +6,8 @@ import tseslint from 'typescript-eslint';
 // (in flat config, later entries override earlier ones).
 export default defineConfig(
   {
-    ignores: ['dist/**', '.test-dist/**', 'node_modules/**'],
+    // logs/: local diagnostics, ignored by git
+    ignores: ['dist/**', '.test-dist/**', 'node_modules/**', 'logs/**'],
   },
   eslint.configs.recommended,
   tseslint.configs.recommended,

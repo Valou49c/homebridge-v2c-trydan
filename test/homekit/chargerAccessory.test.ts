@@ -1,7 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { CHARGING_SUBTYPE, CONTROL_SUBTYPE, ChargerAccessory, PLUGGED_SUBTYPE, SCHEDULE_SUBTYPE } from '../../src/homekit/chargerAccessory.js';
+import {
+  CHARGE_NOW_SUBTYPE, CHARGING_SUBTYPE, CONTROL_SUBTYPE, ChargerAccessory, LOCK_SUBTYPE, PLUGGED_SUBTYPE, SCHEDULE_SUBTYPE,
+} from '../../src/homekit/chargerAccessory.js';
+import type { TileControl } from '../../src/homekit/chargerAccessory.js';
 import { NAMES as LANGUAGE_NAMES } from '../../src/i18n.js';
 import type { Names } from '../../src/i18n.js';
 import { parseRealTimeData } from '../../src/v2c/parseRealTimeData.js';
@@ -410,5 +413,127 @@ describe('ChargerAccessory ConfiguredName', () => {
       assert.equal(outlet.getCharacteristic(C.ConfiguredName).value, 'Recharge autorisée');
       assert.equal(outlet.getCharacteristic(C.Name).value, 'Recharge autorisée');
     }
+  });
+});
+
+describe('ChargerAccessory: "Charger lock" and "Charge now" (ADR 0004)', () => {
+  function withTiles(options: { lock?: boolean; chargeNow?: boolean; refuse?: boolean; fresh?: boolean; existing?: FakePlatformAccessory } = {}) {
+    const platformAccessory = options.existing ?? new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
+    let isFresh = options.fresh ?? true;
+    const calls: string[] = [];
+    const control = (kind: string): TileControl => ({
+      request: async (on, name) => {
+        calls.push(`${kind} ${on} ${name}`);
+        if (options.refuse === true) {
+          throw new Error('refused');
+        }
+      },
+    });
+    const handler = new ChargerAccessory({
+      hap: hap as never,
+      accessory: asPlatformAccessory(platformAccessory),
+      serial: 'SERIAL_1',
+      isFresh: () => isFresh,
+      ...(options.lock === true ? { lock: control('lock') } : {}),
+      ...(options.chargeNow === true ? { chargeNow: control('chargeNow') } : {}),
+    });
+    const lock = platformAccessory.getServiceById(S.LockMechanism, LOCK_SUBTYPE);
+    const chargeNow = platformAccessory.getServiceById(S.Switch, CHARGE_NOW_SUBTYPE);
+    return { platformAccessory, handler, lock, chargeNow, calls, setFresh: (value: boolean) => (isFresh = value) };
+  }
+  const withFields = (fields: Record<string, unknown>) => parseRealTimeData({
+    ...(JSON.parse(fixtureBody(LOCAL_RESPONSES.realtimeConnected)) as Record<string, unknown>), ...fields,
+  });
+
+  it('absent by default; created with their option, named in English by default', () => {
+    const none = withTiles();
+    assert.equal(none.lock, undefined);
+    assert.equal(none.chargeNow, undefined);
+    const both = withTiles({ lock: true, chargeNow: true });
+    assert.ok(both.lock && both.chargeNow);
+    assert.equal(both.lock.getCharacteristic(C.Name).value, 'Charger lock');
+    assert.equal(both.chargeNow.getCharacteristic(C.Name).value, 'Charge now');
+    assert.equal(both.handler.lockTile.removed, false);
+  });
+
+  it('lock: Locked 1 -> SECURED (current and target), 0 -> UNSECURED, unexpected value -> current UNKNOWN', async () => {
+    const { handler, lock } = withTiles({ lock: true });
+    assert.ok(lock);
+    handler.update(withFields({ Locked: 1 }));
+    assert.equal(await readCharacteristic(lock, C.LockCurrentState), C.LockCurrentState.SECURED);
+    assert.equal(await readCharacteristic(lock, C.LockTargetState), C.LockTargetState.SECURED);
+    handler.update(withFields({ Locked: 0 }));
+    assert.equal(await readCharacteristic(lock, C.LockCurrentState), C.LockCurrentState.UNSECURED);
+    assert.equal(lock.getCharacteristic(C.LockTargetState).value, C.LockTargetState.UNSECURED, 'pushed');
+    handler.update(withFields({ Locked: 7 }));
+    assert.equal(await readCharacteristic(lock, C.LockCurrentState), C.LockCurrentState.UNKNOWN);
+    assert.equal(await readCharacteristic(lock, C.LockTargetState), C.LockTargetState.UNSECURED, 'last target kept');
+  });
+
+  it('no reading yet, or stale: "No Response" on both tiles', async () => {
+    const { handler, lock, chargeNow, setFresh } = withTiles({ lock: true, chargeNow: true });
+    assert.ok(lock && chargeNow);
+    await assertNoResponse(readCharacteristic(lock, C.LockCurrentState));
+    await assertNoResponse(readCharacteristic(chargeNow, C.On));
+    handler.update(withFields({}));
+    setFresh(false);
+    await assertNoResponse(readCharacteristic(lock, C.LockCurrentState));
+    await assertNoResponse(readCharacteristic(lock, C.LockTargetState));
+    await assertNoResponse(readCharacteristic(chargeNow, C.On));
+  });
+
+  it('Charge now: On = Timer 0, follows a change made elsewhere (V2C app, button) without any write', async () => {
+    const { handler, chargeNow, calls } = withTiles({ chargeNow: true });
+    assert.ok(chargeNow);
+    handler.update(withFields({ Timer: 1 }));
+    assert.equal(await readCharacteristic(chargeNow, C.On), false);
+    handler.update(withFields({ Timer: 0 }));
+    assert.equal(chargeNow.getCharacteristic(C.On).value, true, 'pushed');
+    handler.update(withFields({ Timer: 1, Paused: 1 }));
+    assert.equal(chargeNow.getCharacteristic(C.On).value, false);
+    assert.deepEqual(calls, []);
+  });
+
+  it('onSet goes to the control with the tile name; held value shown until released', async () => {
+    const { handler, lock, chargeNow, calls } = withTiles({ lock: true, chargeNow: true });
+    assert.ok(lock && chargeNow);
+    handler.update(withFields({ Locked: 0, Timer: 1 }));
+    await writeCharacteristic(lock, C.LockTargetState, C.LockTargetState.SECURED);
+    await writeCharacteristic(chargeNow, C.On, true);
+    assert.deepEqual(calls, ['lock true Charger lock', 'chargeNow true Charge now']);
+    handler.lockDisplay.hold(true);
+    handler.update(withFields({ Locked: 0, Timer: 1 }));
+    assert.equal(await readCharacteristic(lock, C.LockTargetState), C.LockTargetState.SECURED, 'held');
+    assert.equal(await readCharacteristic(lock, C.LockCurrentState), C.LockCurrentState.UNSECURED, 'current is the value read');
+    handler.lockDisplay.release(true);
+    assert.equal(await readCharacteristic(lock, C.LockTargetState), C.LockTargetState.UNSECURED, 'back to the value read');
+  });
+
+  it('a refused command: "No Response"', async () => {
+    const { handler, lock, chargeNow } = withTiles({ lock: true, chargeNow: true, refuse: true });
+    assert.ok(lock && chargeNow);
+    handler.update(withFields({}));
+    await assertNoResponse(writeCharacteristic(lock, C.LockTargetState, C.LockTargetState.SECURED));
+    await assertNoResponse(writeCharacteristic(chargeNow, C.On, true));
+  });
+
+  it('Locked 1: fault on the sensors without enableLockControl, none with it', () => {
+    const without = withTiles();
+    without.handler.update(withFields({ Locked: 1 }));
+    assert.equal(without.handler.values?.statusFault, 1);
+    const withLock = withTiles({ lock: true });
+    withLock.handler.update(withFields({ Locked: 1 }));
+    assert.equal(withLock.handler.values?.statusFault, 0);
+  });
+
+  it('option turned off: the cached tile is removed, with its own name', () => {
+    const cached = new FakePlatformAccessory('Garage', hap.uuid.generate('homebridge-v2c-trydan:DEVICE_1'));
+    cached.addService(S.LockMechanism, 'Verrou de la borne', LOCK_SUBTYPE);
+    cached.addService(S.Switch, 'Charge immédiate', CHARGE_NOW_SUBTYPE);
+    const { handler, lock, chargeNow } = withTiles({ existing: cached });
+    assert.equal(lock, undefined);
+    assert.equal(chargeNow, undefined);
+    assert.deepEqual([handler.lockTile.removed, handler.lockTile.name], [true, 'Verrou de la borne']);
+    assert.deepEqual([handler.chargeNowTile.removed, handler.chargeNowTile.name], [true, 'Charge immédiate']);
   });
 });

@@ -49,7 +49,7 @@ type ClusterState = Record<string, Record<string, unknown>>;
 
 export class FakeMatter {
   readonly uuid = hap.uuid;
-  readonly deviceTypes = { OnOffOutlet: { name: 'OnOffOutlet' }, ElectricalSensor: { name: 'ElectricalSensor' } };
+  readonly deviceTypes = { OnOffOutlet: { name: 'OnOffOutlet' }, ElectricalSensor: { name: 'ElectricalSensor' }, DoorLock: { name: 'DoorLock' } };
   readonly status = { Busy, Failure, InvalidInState, InvalidAction };
   readonly registered: MatterAccessory[] = [];
   readonly unregistered: MatterAccessory[] = [];
@@ -130,6 +130,25 @@ export class FakeMatter {
     if (state !== undefined) {
       const current = state.onOff?.onOff === true;
       state.onOff = { ...state.onOff, onOff: command === 'on' ? true : command === 'off' ? false : !current };
+    }
+  }
+
+  /** Runs a DoorLock command as Homebridge 2.5 does (HomebridgeDoorLockServer): handler, then lockState if it succeeded. */
+  async invokeLock(uuid: string, command: 'lockDoor' | 'unlockDoor'): Promise<void> {
+    const handlers = this.accessory(uuid).handlers as Record<string, Record<string, (() => Promise<void>) | undefined>> | undefined;
+    const handler = handlers?.doorLock?.[command];
+    if (handler === undefined) {
+      throw new Error(`No handler registered for doorLock.${command}`);
+    }
+    this.#handlersRunning++;
+    try {
+      await handler();
+    } finally {
+      this.#handlersRunning--;
+    }
+    const state = this.state.get(uuid);
+    if (state !== undefined) {
+      state.doorLock = { ...state.doorLock, lockState: command === 'lockDoor' ? 1 : 2 };
     }
   }
 

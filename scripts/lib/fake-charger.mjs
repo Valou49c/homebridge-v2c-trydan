@@ -4,7 +4,10 @@
 // It ONLY listens on 127.0.0.1 (hard-coded, not configurable) and never sends any request. It answers:
 // - GET /RealTimeData: a RealTimeData payload (anonymized tokens, firmware "fake") from a scenario;
 // - GET /write/Paused=0 and /write/Paused=1: applied to the simulated state ("OK"), like firmware 2.5.2;
-// - any other /write/ keyword: 403, nothing changed; anything else: 404; any other method: 405.
+// - GET /write/Locked=0|1 and /write/Timer=0|1: the field only is set ("OK"), as the terminal commands
+//   `locked` and `timer` do. The real effect of these writes is NOT known (to observe, ADR 0004): no
+//   interaction is simulated (the charge does not stop, Paused and the scenario are unchanged);
+// - any other /write/ keyword or value: 403, nothing changed; anything else: 404; any other method: 405.
 //
 // Simulated behaviour, from the observations of the real charger (docs/v2c-api-observations.md):
 // - ChargeState stays 2 (C) while paused; ChargePower keeps the pre-pause value for 15 s, then 0;
@@ -15,7 +18,10 @@
 //   pause: a few seconds of "house" at about 7 kW with the subtract strategy, as observed);
 //   GridPower = HousePower. direct: same states, but HousePower = house only and GridPower = house + charge
 //   (the other house formula hypothesis). No PV, no battery;
-// - ChargeEnergy (kWh) accumulates while power is delivered and resets when the vehicle is unplugged.
+// - ChargeEnergy (kWh) accumulates while power is delivered and resets when the vehicle is unplugged;
+// - flaky: cycle, but every request (reads and writes) is answered late, like the slow charger of the
+//   diagnosis (ADR 0005): half of them after FLAKY_DROP_DELAY_MS (after the plugin's 8 s timeout), the others
+//   after 0 to FLAKY_MAX_DELAY_MS. A write is applied when its answer is sent, not if the client has given up.
 //
 // Alerts (typed in the fake charger's terminal, applied from the next reading; see FAKE_CHARGER_COMMANDS):
 // SlaveError (clamp meter), Locked (charger disabled), Timer (schedule) and ChargeState 4, 5 or 6 (no power then).
@@ -24,7 +30,7 @@ import { createServer } from 'node:http';
 
 export const LISTEN_HOST = '127.0.0.1';
 export const DEFAULT_PORT = 8080;
-export const SCENARIOS = Object.freeze(['cycle', 'direct', 'idle', 'connected', 'charging', 'paused']);
+export const SCENARIOS = Object.freeze(['cycle', 'direct', 'idle', 'connected', 'charging', 'paused', 'flaky']);
 export const FAKE_CHARGER_USAGE = `Usage: node scripts/fake-charger.mjs [--port <1024-65535>] [--scenario ${SCENARIOS.join('|')}]
   Listens on ${LISTEN_HOST} only (default port ${DEFAULT_PORT}). Plugin host: "${LISTEN_HOST}:<port>".`;
 
@@ -35,6 +41,22 @@ export const HOUSE_PERIOD_MS = 10 * 60_000;
 export const HOUSE_STEP_W = 2000;
 export const HOUSE_STEP_EVERY_MS = 15 * 60_000;
 export const HOUSE_STEP_MS = 3 * 60_000;
+/** flaky: share of requests answered only after FLAKY_DROP_DELAY_MS */
+export const FLAKY_DROP_PROBABILITY = 0.5;
+/** flaky: longer than the plugin's read timeout (8 s): seen as a timeout */
+export const FLAKY_DROP_DELAY_MS = 10_000;
+/** flaky: the other requests are answered after 0 to this delay */
+export const FLAKY_MAX_DELAY_MS = 4_500;
+
+/**
+ * flaky: delay before answering one request, in ms.
+ *
+ * @param {() => number} random uniform in [0, 1)
+ */
+export function flakyDelayMs(random) {
+  return random() < FLAKY_DROP_PROBABILITY ? FLAKY_DROP_DELAY_MS : Math.round(random() * FLAKY_MAX_DELAY_MS);
+}
+
 /** HousePower includes the charge this late (cycle) */
 export const HOUSE_LAG_MS = 5_000;
 export const PAUSE_LAG_MS = 15_000;
@@ -97,9 +119,9 @@ export class FakeCharger {
   /** @type {FakeAlerts} */
   #alerts = { slaveError: 0, locked: 0, timer: 0, forcedState: undefined };
 
-  /** cycle or direct */
+  /** cycle, direct or flaky */
   get #cycles() {
-    return this.#scenario === 'cycle' || this.#scenario === 'direct';
+    return this.#scenario === 'cycle' || this.#scenario === 'direct' || this.#scenario === 'flaky';
   }
 
   /**
@@ -306,19 +328,37 @@ export function parseArgs(argv) {
 /**
  * Starts the HTTP server on 127.0.0.1 (never another address).
  *
- * @param {{ port: number, scenario: string, now?: () => number, log?: (line: string) => void }} options
+ * `random` (flaky delays) is injectable for tests; `wait` too (default: a timer cleared when the server closes).
+ *
+ * @param {{ port: number, scenario: string, now?: () => number, log?: (line: string) => void,
+ *   random?: () => number, wait?: (ms: number) => Promise<void> }} options
  * @returns {Promise<{ server: import('node:http').Server, port: number, charger: FakeCharger }>}
  */
 export async function startFakeCharger(options) {
   const now = options.now ?? (() => Date.now());
   const log = options.log ?? (() => undefined);
+  const random = options.random ?? Math.random;
   const charger = new FakeCharger(options.scenario, now());
-  const server = createServer((req, res) => {
-    const path = req.url ?? '';
+  /** @type {Set<NodeJS.Timeout>} */
+  const timers = new Set();
+  const wait = options.wait ?? ((/** @type {number} */ ms) => new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      resolve(undefined);
+    }, ms);
+    timers.add(timer);
+  }));
+  /**
+   * @param {import('node:http').IncomingMessage} req
+   * @param {import('node:http').ServerResponse} res
+   * @param {string} path
+   * @param {string} [note]
+   */
+  function handle(req, res, path, note = '') {
     const reply = (/** @type {number} */ status, /** @type {string} */ body, type = 'text/plain') => {
       res.writeHead(status, { 'content-type': type });
       res.end(body);
-      log(`${req.method ?? '?'} ${path} -> ${status}`);
+      log(`${req.method ?? '?'} ${path} -> ${status}${note}`);
     };
     if (req.method !== 'GET') {
       reply(405, 'Method Not Allowed');
@@ -333,13 +373,40 @@ export async function startFakeCharger(options) {
       if (write[1] === 'Paused' && (write[2] === '0' || write[2] === '1')) {
         charger.setPaused(write[2] === '1' ? 1 : 0, now());
         reply(200, '"OK"');
+      } else if ((write[1] === 'Locked' || write[1] === 'Timer') && (write[2] === '0' || write[2] === '1')) {
+        // Field only, no simulated interaction (real behaviour unknown)
+        charger.command(`${write[1].toLowerCase()} ${write[2]}`);
+        reply(200, '"OK"');
       } else {
         reply(403, 'Forbidden');
       }
       return;
     }
     reply(404, 'Not Found');
+  }
+  const server = createServer((req, res) => {
+    const path = req.url ?? '';
+    if (options.scenario !== 'flaky') {
+      handle(req, res, path);
+      return;
+    }
+    const delay = flakyDelayMs(random);
+    wait(delay).then(() => {
+      if (req.socket.destroyed) {
+        // The client gave up (timeout): nothing is applied, as if the request had been lost
+        log(`${req.method ?? '?'} ${path} -> no answer (flaky: ${delay} ms, client gone)`);
+        return;
+      }
+      handle(req, res, path, ` (flaky: ${delay} ms)`);
+    }, () => undefined);
   });
+  server.on('close', () => {
+    for (const timer of timers) {
+      clearTimeout(timer);
+    }
+    timers.clear();
+  });
+
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(options.port, LISTEN_HOST, () => resolve(undefined));

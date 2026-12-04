@@ -28,7 +28,7 @@ car, and the cumulative charging energy for the Energy view.
    code. No new dependency.
 2. **"Charger" with `enableControl`**: one Matter `OnOffOutlet` **with measurement** (power: 0 W while paused, otherwise
    the raw `ChargePower`, L1 voltage and current; cumulative charging energy) **and** pause/resume through the same
-   `PauseController` as the HomeKit outlet (same allowlist, read-back, 5 s rule, duplicates; [ADR 0002](0002-write-policy.md)).
+   `CommandController` as the HomeKit outlet (same allowlist, read-back, 5 s rule, duplicates; [ADR 0002](0002-write-policy.md)).
    `BUSY` and `RATE_LIMITED` answer `Busy`, other refusals `Failure`, and the OnOff state stays as it was. It is the
    only measuring accessory of the charge, so it is counted once in the "Power" summary.
 3. **"Charger" without `enableControl`**: an `ElectricalSensor` with the same measurement and no command, so that no
@@ -43,7 +43,8 @@ car, and the cumulative charging energy for the Energy view.
    request is sent from `src/matter/` or `src/energy/` (tested).
 6. **Power**: values above 25 kW or negative are not used; `null` ("no measurement") when the reading is stale.
    **Reachability**: `bridgedDeviceBasicInformation.reachable` is set to `false` when the last reading is stale (3
-   polling intervals) and back to `true` at the next reading, with a timer so that it happens even during a backoff.
+   polling intervals; max(3 intervals, 90 s) and no backoff since ADR 0005) and back to `true` at the next reading, with
+   a timer so that it happens exactly when the reading becomes stale.
 7. **Energy source: integration of the displayed power**, not `ChargeEnergy`, whose resolution and reset behaviour are
    unknown. Each reading's power is held until the next one; nothing is integrated across a gap of more than 3
    polling intervals. A session runs from plug-in to unplug, pauses included; at its end the integrated energy is

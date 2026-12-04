@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import type { PlatformConfig } from 'homebridge';
 
 import { clockText, connectionTag, resultText, traced } from '../../src/control/commandTrace.js';
-import { ControlRefusedError } from '../../src/control/pauseController.js';
+import { ControlRefusedError } from '../../src/control/commandController.js';
 import { CONTROL_SUBTYPE } from '../../src/homekit/chargerAccessory.js';
 import { V2CTrydanPlatform } from '../../src/platform.js';
 import { PLATFORM_NAME } from '../../src/settings.js';

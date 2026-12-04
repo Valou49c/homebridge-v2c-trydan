@@ -2,8 +2,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
-  ACTIVE_CHARGE_MIN_W, GENERAL_FAULT, NO_FAULT, OCCUPANCY_DETECTED, OCCUPANCY_NOT_DETECTED,
-  chargingValue, isActivelyCharging, outletInUseValue, outletOnValue, scheduledValue, statusFaultValue, toHomeKitValues,
+  ACTIVE_CHARGE_MIN_W, GENERAL_FAULT, LOCK_SECURED, LOCK_UNKNOWN, LOCK_UNSECURED, NO_FAULT, OCCUPANCY_DETECTED, OCCUPANCY_NOT_DETECTED,
+  chargeNowValue, chargingValue, lockCurrentStateValue, isActivelyCharging, outletInUseValue, outletOnValue, scheduledValue, statusFaultValue, toHomeKitValues,
   vehicleConnectedValue,
 } from '../../src/homekit/mapping.js';
 import type { ChargingInputs } from '../../src/homekit/mapping.js';
@@ -148,5 +148,34 @@ describe('HomeKit mapping: outlet', () => {
     assert.equal(outletInUseValue(inputs(ChargeState.Charging, true, 0)), false);
     assert.equal(outletInUseValue(inputs(ChargeState.Charging, false, 0)), false);
     assert.equal(outletInUseValue(inputs(ChargeState.Connected, false, 6937)), false);
+  });
+});
+
+describe('HomeKit mapping: lock and Charge now (ADR 0004)', () => {
+  it('HAP constants: LockCurrentState and LockTargetState', () => {
+    assert.equal(LOCK_UNSECURED, hap.Characteristic.LockCurrentState.UNSECURED);
+    assert.equal(LOCK_SECURED, hap.Characteristic.LockCurrentState.SECURED);
+    assert.equal(LOCK_UNKNOWN, hap.Characteristic.LockCurrentState.UNKNOWN);
+    assert.equal(LOCK_UNSECURED, hap.Characteristic.LockTargetState.UNSECURED);
+    assert.equal(LOCK_SECURED, hap.Characteristic.LockTargetState.SECURED);
+  });
+
+  it('Locked 1 -> SECURED, 0 -> UNSECURED, absent or unexpected -> UNKNOWN', () => {
+    assert.equal(lockCurrentStateValue(true), LOCK_SECURED);
+    assert.equal(lockCurrentStateValue(false), LOCK_UNSECURED);
+    assert.equal(lockCurrentStateValue(undefined), LOCK_UNKNOWN);
+  });
+
+  it('Charge now On = Timer 0 (inverted); unknown Timer -> undefined', () => {
+    assert.equal(chargeNowValue(false), true);
+    assert.equal(chargeNowValue(true), false);
+    assert.equal(chargeNowValue(undefined), undefined);
+  });
+
+  it('a voluntary lock (enableLockControl) is no fault; the charge faults still are', () => {
+    assert.equal(statusFaultValue(ChargeState.Connected, true, false), NO_FAULT);
+    assert.equal(statusFaultValue(ChargeState.Connected, true, true), GENERAL_FAULT);
+    assert.equal(statusFaultValue(ChargeState.Fault, true, false), GENERAL_FAULT);
+    assert.equal(statusFaultValue(ChargeState.VentilationRequired, false, false), GENERAL_FAULT);
   });
 });

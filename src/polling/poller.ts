@@ -1,5 +1,6 @@
-// One poller per charger: one request at a time, cache of the last successful reading,
-// backoff after errors, transition-only logging. Never throws and leaves no promise unhandled.
+// One poller per charger: one request at a time, cache of the last successful reading, the next attempt one
+// interval after the end of the previous one, success or failure (no backoff: local HTTP has no quota, ADR 0005),
+// transition-only logging. Never throws and leaves no promise unhandled.
 
 import { AlertTracker, chargeStateFault } from '../v2c/alerts.js';
 import type { AlertOptions } from '../v2c/alerts.js';
@@ -7,7 +8,8 @@ import { describeError } from '../v2c/errors.js';
 import type { ChargeState, RealTimeReading } from '../v2c/types.js';
 
 export const STALE_AFTER_INTERVALS = 3;
-export const MAX_BACKOFF_MS = 5 * 60 * 1000;
+/** A slow charger answering one read in two must not show "No Response" (ADR 0005) */
+export const MIN_STALE_AFTER_MS = 90_000;
 /** No answer for this long: one warning per outage (powered off, or a new address after a power cut) */
 export const LONG_OUTAGE_MS = 30 * 60 * 1000;
 
@@ -59,9 +61,12 @@ export interface PollerOptions {
 /** Where a pause/resume transition was observed. */
 type ReadingOrigin = 'poll' | 'confirmation';
 
-/** Delay after `failures` consecutive errors: 2 x interval, doubled each time, at most 5 minutes. */
-export function backoffDelay(intervalMs: number, failures: number): number {
-  return Math.min(MAX_BACKOFF_MS, intervalMs * 2 ** Math.max(1, failures));
+/**
+ * Age beyond which the last successful reading is stale: HomeKit "No Response", Matter "no measurement",
+ * commands refused. max(3 intervals, 90 s). The only definition of staleness (poller and platform).
+ */
+export function staleAfterMs(intervalMs: number): number {
+  return Math.max(STALE_AFTER_INTERVALS * intervalMs, MIN_STALE_AFTER_MS);
 }
 
 export class ChargerPoller {
@@ -75,7 +80,10 @@ export class ChargerPoller {
   #reading: RealTimeReading | undefined;
   #readingAt: number | undefined;
   #online: boolean | undefined;
-  #failures = 0;
+  /** A successful reading has been obtained at least once since construction */
+  #seenOnline = false;
+  /** "now offline" was logged: the last reading became stale during the current outage */
+  #offlineWarned = false;
   /** Start of the current outage (first failed request), undefined while the charger answers */
   #outageSince: number | undefined;
   #outageWarned = false;
@@ -138,19 +146,28 @@ export class ChargerPoller {
 
   /** Injects a reading obtained elsewhere (write confirmation) into the cache, as a poll would. */
   accept(reading: RealTimeReading): void {
-    this.#online = true;
-    this.#endOutage();
+    this.#markOnline();
     this.#apply(reading, 'confirmation');
   }
 
-  #endOutage(): void {
+  /** The charger answered: ends the outage, logs "online" or "back online" when due. */
+  #markOnline(): void {
+    const { name, log } = this.#options;
+    if (this.#offlineWarned) {
+      log.info(`${name}: charger back online`);
+    } else if (!this.#seenOnline) {
+      log.info(`${name}: charger online`);
+    }
+    this.#seenOnline = true;
+    this.#offlineWarned = false;
+    this.#online = true;
     this.#outageSince = undefined;
     this.#outageWarned = false;
   }
 
-  /** True when a successful reading exists and is at most 3 intervals old. */
+  /** True when a successful reading exists and is at most staleAfterMs(interval) old. */
   isFresh(): boolean {
-    return this.#readingAt !== undefined && this.#now() - this.#readingAt <= STALE_AFTER_INTERVALS * this.#options.intervalMs;
+    return this.#readingAt !== undefined && this.#now() - this.#readingAt <= staleAfterMs(this.#options.intervalMs);
   }
 
   #schedule(delayMs: number): void {
@@ -178,13 +195,13 @@ export class ChargerPoller {
       if (!this.#running || generation !== this.#generation) {
         return;
       }
-      this.#failures++;
-      const delay = backoffDelay(intervalMs, this.#failures);
       const reason = describeError(error);
-      if (this.#online === true) {
-        log.warn(`${name}: charger unreachable, now offline (${reason})`);
-      } else if (this.#online === undefined) {
+      if (this.#online === undefined) {
         log.info(`${name}: charger not reachable yet (${reason}), retrying`);
+      } else if (this.#readingAt !== undefined && !this.#offlineWarned && !this.isFresh()) {
+        // A single failed read is not an outage: warn only once HomeKit shows "No Response"
+        this.#offlineWarned = true;
+        log.warn(`${name}: charger unreachable, now offline (${reason})`);
       }
       this.#online = false;
       this.#outageSince ??= started;
@@ -194,27 +211,20 @@ export class ChargerPoller {
         log.warn(`${name}: no answer for ${LONG_OUTAGE_MS / 60_000} min at the configured address; check that the charger is powered `
           + 'and that its address has not changed (reserve it in your router)');
       }
-      log.debug(`${name} (${host}): read failed (${reason}), next attempt in ${Math.round(delay / 1000)} s`);
+      log.debug(`${name} (${host}): read failed (${reason}), next attempt in ${Math.round(intervalMs / 1000)} s`);
       try {
         this.#options.onFailure?.();
       } catch (callbackError) {
         log.warn(`${name}: error while updating HomeKit (${describeError(callbackError)})`);
       }
-      this.#schedule(delay);
+      this.#schedule(intervalMs);
       return;
     }
     if (!this.#running || generation !== this.#generation) {
       return;
     }
 
-    this.#failures = 0;
-    this.#endOutage();
-    if (this.#online === false) {
-      log.info(`${name}: charger back online`);
-    } else if (this.#online === undefined) {
-      log.info(`${name}: charger online`);
-    }
-    this.#online = true;
+    this.#markOnline();
 
     if (started <= this.#discardBefore) {
       log.debug(`${name} (${host}): reading discarded, its request started before the last write`);

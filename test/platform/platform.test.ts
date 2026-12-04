@@ -213,9 +213,11 @@ describe('V2CTrydanPlatform runtime', () => {
     const calls = clients.get('192.0.2.10')?.calls;
     assert.equal(await readCharacteristic(charging, C.OccupancyDetected), 1);
     assert.equal(clients.get('192.0.2.10')?.calls, calls, 'onGet does not touch the network');
-    await clock.advance(30_000);
-    assert.equal(await readCharacteristic(charging, C.OccupancyDetected), 1, 'still fresh at 3 intervals');
-    await clock.advance(10_000);
+    await clock.advance(40_000);
+    assert.equal(await readCharacteristic(charging, C.OccupancyDetected), 1, 'still fresh beyond 3 intervals');
+    await clock.advance(50_000);
+    assert.equal(await readCharacteristic(charging, C.OccupancyDetected), 1, 'still fresh at 90 s');
+    await clock.advance(1);
     await assert.rejects(readCharacteristic(charging, C.OccupancyDetected), (error) => error === hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
   });
 

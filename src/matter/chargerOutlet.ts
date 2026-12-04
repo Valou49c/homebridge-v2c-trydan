@@ -4,7 +4,7 @@
 // It is the only measuring accessory of the charge: the "Power" summary of the room counts it once.
 // - Power: 0 W while paused, otherwise the raw ChargePower (L1 voltage and current); null when offline or stale.
 //   Energy: chargeWh, pushed at most every 60 s.
-// - OnOff = not paused; "No Response" when offline or stale. Commands go to the same PauseController as the
+// - OnOff = not paused; "No Response" when offline or stale. Commands go to the same CommandController as the
 //   HAP outlet. No request and no URL here: the controller is the only path to a write (ADR 0002).
 // Homebridge runs a handler before it updates the OnOff state and asks plugins not to push state from inside
 // a handler: OnOff pushes are therefore deferred while a handler runs.
@@ -13,8 +13,8 @@ import type { MatterAccessory } from 'homebridge';
 
 import { traced } from '../control/commandTrace.js';
 import type { TraceOptions } from '../control/commandTrace.js';
-import { ControlRefusedError } from '../control/pauseController.js';
-import type { OutletDisplay } from '../control/pauseController.js';
+import { ControlRefusedError } from '../control/commandController.js';
+import type { OutletDisplay } from '../control/commandController.js';
 import type { MatterPowerValues } from '../energy/chargePower.js';
 import { BridgedAccessory, withoutStack } from './bridgedAccessory.js';
 import type { AccessoryLogger, MatterLike } from './bridgedAccessory.js';
@@ -25,7 +25,7 @@ import type { AccessoryLogger, MatterLike } from './bridgedAccessory.js';
  */
 export const CHARGER_OUTLET_UUID_SUFFIX = ':energy-charger-outlet';
 
-/** The pause controller as seen from Matter (the display is chosen by the platform). */
+/** The command controller as seen from Matter (the display is chosen by the platform). */
 export interface OutletControl {
   requestOn(on: boolean): Promise<void>;
   /** Cached Paused value, for toggle */

@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { CONFIRM_EXTRA_READS, CONFIRM_INTERVAL_MS, confirmPaused } from '../../src/v2c/confirmPaused.js';
+import { CONFIRM_EXTRA_READS, CONFIRM_INTERVAL_MS, confirmFlag, confirmPaused } from '../../src/v2c/confirmPaused.js';
 import { NetworkError } from '../../src/v2c/errors.js';
 import { parseRealTimeData } from '../../src/v2c/parseRealTimeData.js';
 import type { RealTimeReading } from '../../src/v2c/types.js';
@@ -69,5 +69,37 @@ describe('confirmPaused', () => {
   it('a reading with an unknown Paused value never confirms', async () => {
     const result = await confirmPaused(script([withPaused(7)]), true, { sleep });
     assert.equal(result.confirmed, false);
+  });
+});
+
+function withFields(fields: Record<string, unknown>): RealTimeReading {
+  return parseRealTimeData({ ...(JSON.parse(fixtureBody(LOCAL_RESPONSES.realtimeConnected)) as Record<string, unknown>), ...fields });
+}
+
+describe('confirmFlag', () => {
+  const sleep = async () => undefined;
+
+  it('disabled (Locked) and timerEnabled (Timer): confirmed when the read value matches', async () => {
+    const locked = await confirmFlag(script([withFields({ Locked: 0 }), withFields({ Locked: 1 })]), 'disabled', true, { sleep });
+    assert.deepEqual({ confirmed: locked.confirmed, attempts: locked.attempts }, { confirmed: true, attempts: 2 });
+    const timer = await confirmFlag(script([withFields({ Timer: 0 })]), 'timerEnabled', false, { sleep });
+    assert.deepEqual({ confirmed: timer.confirmed, attempts: timer.attempts }, { confirmed: true, attempts: 1 });
+  });
+
+  it('only the requested flag counts', async () => {
+    const result = await confirmFlag(script([withFields({ Paused: 1, Locked: 0, Timer: 1 })]), 'disabled', true, { sleep });
+    assert.deepEqual({ confirmed: result.confirmed, reads: result.reads, attempts: result.attempts }, { confirmed: false, reads: 4, attempts: 4 });
+  });
+
+  it('an unexpected value never confirms; read errors count as attempts', async () => {
+    const unknown = await confirmFlag(script([withFields({ Timer: 7 })]), 'timerEnabled', true, { sleep });
+    assert.equal(unknown.confirmed, false);
+    const failing = await confirmFlag(script([new NetworkError('ECONNRESET')]), 'disabled', false, { sleep });
+    assert.deepEqual({ confirmed: failing.confirmed, reads: failing.reads, attempts: failing.attempts }, { confirmed: false, reads: 0, attempts: 4 });
+  });
+
+  it('confirmPaused is confirmFlag on paused', async () => {
+    const result = await confirmPaused(script([withFields({ Paused: 1, Locked: 0 })]), true, { sleep });
+    assert.equal(result.confirmed, true);
   });
 });

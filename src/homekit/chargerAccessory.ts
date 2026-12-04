@@ -1,16 +1,18 @@
 // HomeKit accessory of one charger: two read-only occupancy sensors, a third one "Charging scheduled" only with
-// showSchedule (read-only, the charger's Timer) and, only when enableControl is on, an Outlet "Charging allowed"
-// (On = not paused) whose onSet goes through the pause controller.
+// showSchedule (read-only, the charger's Timer) and, each behind its option, the controls whose onSet goes through
+// the command controller: the Outlet "Charging allowed" (enableControl, On = not paused), the LockMechanism
+// "Charger lock" (enableLockControl, SECURED = Locked 1) and the Switch "Charge now" (enableScheduleControl,
+// On = Timer 0). A control whose option is off is not created, and removed if cached.
 // onGet handlers read the poller cache only, never the network. Service names come from the language
 // option (src/i18n.ts) only for services created now: a cached service keeps its name.
 
 import type { API, CharacteristicValue, PlatformAccessory, Service } from 'homebridge';
 
-import { outletInUseValue, outletOnValue, toHomeKitValues } from './mapping.js';
+import { LOCK_SECURED, LOCK_UNSECURED, chargeNowValue, lockCurrentStateValue, outletInUseValue, outletOnValue, toHomeKitValues } from './mapping.js';
 import type { HomeKitValues } from './mapping.js';
 import { connectionTag, traced } from '../control/commandTrace.js';
 import type { TraceOptions } from '../control/commandTrace.js';
-import type { OutletDisplay } from '../control/pauseController.js';
+import type { CommandDisplay, OutletDisplay } from '../control/commandController.js';
 import { NAMES } from '../i18n.js';
 import type { Names } from '../i18n.js';
 import type { RealTimeReading } from '../v2c/types.js';
@@ -21,13 +23,65 @@ export const PLUGGED_SUBTYPE = 'plugged';
 export const CHARGING_SUBTYPE = 'charging';
 export const CONTROL_SUBTYPE = 'charge-control';
 export const SCHEDULE_SUBTYPE = 'schedule';
+export const LOCK_SUBTYPE = 'lock';
+export const CHARGE_NOW_SUBTYPE = 'charge-now';
 
 type Hap = API['hap'];
 
-/** The pause controller as seen by the accessory. */
+/** The command controller as seen by the accessory. */
 export interface ChargeControl {
   /** `name`: name of the Outlet in the Home app, for the logs */
   requestOn(on: boolean, display: OutletDisplay, name: string): Promise<void>;
+}
+
+/** A lock or Charge now command (the display is chosen by the platform); `name`: name of the tile, for the logs. */
+export interface TileControl {
+  request(on: boolean, name: string): Promise<void>;
+}
+
+/**
+ * Value of a control tile: the value read (`value`) and the value shown to HomeKit, which is held at the requested
+ * value while a command is applied (poll results do not override it).
+ */
+class HeldValue {
+  value: boolean | undefined;
+  #shown: boolean | undefined;
+  #holding = false;
+
+  constructor(private readonly push: (value: boolean) => void) {}
+
+  set(value: boolean | undefined): void {
+    this.value = value;
+    if (!this.#holding) {
+      this.show();
+    }
+  }
+
+  show(): void {
+    if (this.value !== undefined && this.value !== this.#shown) {
+      this.#shown = this.value;
+      this.push(this.value);
+    }
+  }
+
+  /** CommandDisplay of this tile */
+  readonly display: CommandDisplay = {
+    hold: (on) => {
+      this.#holding = true;
+      this.#shown = on;
+    },
+    release: (pushCached) => {
+      this.#holding = false;
+      if (pushCached) {
+        this.show();
+      }
+    },
+  };
+
+  /** What onGet answers: the held value during a command, otherwise the value read */
+  get current(): boolean | undefined {
+    return this.#holding && this.#shown !== undefined ? this.#shown : this.value;
+  }
 }
 
 export interface ChargerAccessoryOptions {
@@ -45,6 +99,22 @@ export interface ChargerAccessoryOptions {
   names?: Readonly<Names>;
   /** showSchedule: adds the sensor "Charging scheduled"; off, it is removed if cached */
   showSchedule?: boolean;
+  /**
+   * Present only when enableLockControl is on: adds the LockMechanism "Charger lock", and Locked 1 is then no fault
+   * on the sensors. Absent: the lock is removed if cached.
+   */
+  lock?: TileControl;
+  /** Present only when enableScheduleControl is on: adds the Switch "Charge now". Absent: removed if cached. */
+  chargeNow?: TileControl;
+}
+
+/** A control service of the accessory: created, restored or removed according to its option. */
+interface ControlTile {
+  service: Service | undefined;
+  /** Name as created, restored or removed (logs) */
+  name: string;
+  /** True when a cached service was removed because its option is off */
+  removed: boolean;
 }
 
 export class ChargerAccessory implements OutletDisplay {
@@ -72,12 +142,23 @@ export class ChargerAccessory implements OutletDisplay {
   #outletShown: boolean | undefined;
   #outletInUse: boolean | undefined;
   #holding = false;
+  /** "Charger lock" (enableLockControl) */
+  readonly lockTile: ControlTile;
+  /** "Charge now" (enableScheduleControl) */
+  readonly chargeNowTile: ControlTile;
+  /** LockTargetState, held during a command */
+  readonly #lockTarget: HeldValue;
+  #lockCurrent: number | undefined;
+  /** "Charge now" On, held during a command */
+  readonly #chargeNow: HeldValue;
+  readonly #lockIsFault: boolean;
 
   constructor(options: ChargerAccessoryOptions) {
     this.accessory = options.accessory;
     this.#hap = options.hap;
     this.#isFresh = options.isFresh;
     this.#trace = options.trace;
+    this.#lockIsFault = options.lock === undefined;
     const { Service: S, Characteristic: C } = this.#hap;
 
     const info = this.accessory.getService(S.AccessoryInformation) ?? this.accessory.addService(S.AccessoryInformation);
@@ -118,13 +199,34 @@ export class ChargerAccessory implements OutletDisplay {
       this.outletName = this.#ensureConfiguredName(this.#outlet, names.control);
       this.#setupOutlet(this.#outlet, options.control);
     }
+
+    this.lockTile = this.#tile(S.LockMechanism, LOCK_SUBTYPE, names.lock, options.lock !== undefined);
+    this.#lockTarget = new HeldValue((locked) => this.lockTile.service?.updateCharacteristic(C.LockTargetState, locked ? LOCK_SECURED : LOCK_UNSECURED));
+    if (this.lockTile.service !== undefined && options.lock !== undefined) {
+      this.#setupLock(this.lockTile.service, options.lock);
+    }
+    this.chargeNowTile = this.#tile(S.Switch, CHARGE_NOW_SUBTYPE, names.chargeNow, options.chargeNow !== undefined);
+    this.#chargeNow = new HeldValue((on) => this.chargeNowTile.service?.updateCharacteristic(C.On, on));
+    if (this.chargeNowTile.service !== undefined && options.chargeNow !== undefined) {
+      this.#setupChargeNow(this.chargeNowTile.service, options.chargeNow);
+    }
+  }
+
+  /** CommandDisplay of the lock tile (target held during a command) */
+  get lockDisplay(): CommandDisplay {
+    return this.#lockTarget.display;
+  }
+
+  /** CommandDisplay of the Charge now tile */
+  get chargeNowDisplay(): CommandDisplay {
+    return this.#chargeNow.display;
   }
 
   /** Applies a new successful reading; characteristics are pushed only when their value changes. */
   update(reading: RealTimeReading): void {
     const { Characteristic: C } = this.#hap;
     const previous = this.#values;
-    const next = toHomeKitValues(reading.state, previous);
+    const next = toHomeKitValues(reading.state, previous, this.#lockIsFault);
     this.#values = next;
 
     this.#push(this.#plugged, C.OccupancyDetected, previous?.vehicleConnected, next.vehicleConnected);
@@ -144,6 +246,26 @@ export class ChargerAccessory implements OutletDisplay {
       this.#outletOn = outletOnValue(reading.state.paused);
       if (!this.#holding) {
         this.#showOutletOn();
+      }
+    }
+
+    const lock = this.lockTile.service;
+    if (lock !== undefined) {
+      const current = lockCurrentStateValue(reading.state.disabled);
+      if (current !== this.#lockCurrent) {
+        this.#lockCurrent = current;
+        lock.updateCharacteristic(C.LockCurrentState, current);
+      }
+      // An unexpected value keeps the last target shown
+      if (reading.state.disabled !== undefined) {
+        this.#lockTarget.set(reading.state.disabled);
+      }
+    }
+    if (this.chargeNowTile.service !== undefined) {
+      // Follows the value read, also when the V2C app or the charger's button changes Timer
+      const on = chargeNowValue(reading.state.timerEnabled);
+      if (on !== undefined) {
+        this.#chargeNow.set(on);
       }
     }
 
@@ -177,6 +299,72 @@ export class ChargerAccessory implements OutletDisplay {
 
   get hasSchedule(): boolean {
     return this.#schedule !== undefined;
+  }
+
+  /** Creates or restores a control service when `wanted`, otherwise removes a cached one. */
+  #tile(type: typeof Service.LockMechanism | typeof Service.Switch, subtype: string, name: string, wanted: boolean): ControlTile {
+    const existing = this.accessory.getServiceById(type, subtype);
+    if (!wanted) {
+      const tile = { service: undefined, name: existing === undefined ? name : this.#nameOf(existing, name), removed: existing !== undefined };
+      if (existing !== undefined) {
+        this.accessory.removeService(existing);
+      }
+      return tile;
+    }
+    const service = existing ?? this.accessory.addService(type, name, subtype);
+    return { service, name: this.#ensureConfiguredName(service, name), removed: false };
+  }
+
+  #setupLock(lock: Service, control: TileControl): void {
+    const { Characteristic: C } = this.#hap;
+    lock.getCharacteristic(C.LockCurrentState).onGet(() => {
+      this.#current();
+      if (this.#lockCurrent === undefined) {
+        throw this.#noResponse();
+      }
+      return this.#lockCurrent;
+    });
+    lock.getCharacteristic(C.LockTargetState)
+      .onGet(() => {
+        this.#current();
+        const locked = this.#lockTarget.current;
+        if (locked === undefined) {
+          throw this.#noResponse();
+        }
+        return locked ? LOCK_SECURED : LOCK_UNSECURED;
+      })
+      .onSet(async (value: CharacteristicValue, _context, connection) => {
+        const locked = value === LOCK_SECURED;
+        await this.#command(control, locked, this.lockTile.name, `set "${this.lockTile.name}" ${locked ? 'secured' : 'unsecured'}`,
+          connection?.sessionID);
+      });
+  }
+
+  #setupChargeNow(service: Service, control: TileControl): void {
+    const { Characteristic: C } = this.#hap;
+    service.getCharacteristic(C.On)
+      .onGet(() => {
+        this.#current();
+        const on = this.#chargeNow.current;
+        if (on === undefined) {
+          throw this.#noResponse();
+        }
+        return on;
+      })
+      .onSet(async (value: CharacteristicValue, _context, connection) => {
+        const on = value === true || value === 1;
+        await this.#command(control, on, this.chargeNowTile.name, `set "${this.chargeNowTile.name}" ${on ? 'on' : 'off'}`, connection?.sessionID);
+      });
+  }
+
+  async #command(control: TileControl, on: boolean, name: string, label: string, sessionId: string | undefined): Promise<void> {
+    const request = () => control.request(on, name);
+    try {
+      await (this.#trace === undefined ? request() : traced(this.#trace, label, connectionTag(sessionId), request));
+    } catch {
+      // Refused or failed: logged by the controller; HomeKit shows "No Response"
+      throw this.#noResponse();
+    }
   }
 
   #setupOutlet(outlet: Service, control: ChargeControl): void {

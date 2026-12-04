@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 
-import { ChargerPoller, LONG_OUTAGE_MS, MAX_BACKOFF_MS, backoffDelay, realScheduler } from '../../src/polling/poller.js';
+import { ChargerPoller, LONG_OUTAGE_MS, MIN_STALE_AFTER_MS, realScheduler, staleAfterMs } from '../../src/polling/poller.js';
 import type { PollerLogger, PollerOptions } from '../../src/polling/poller.js';
 import { NetworkError, TimeoutError } from '../../src/v2c/errors.js';
 import { parseRealTimeData } from '../../src/v2c/parseRealTimeData.js';
@@ -54,53 +54,120 @@ describe('ChargerPoller', () => {
     poller.stop();
   });
 
-  it('caches the last successful reading, stale after 3 intervals', async () => {
+  it('caches the last successful reading, stale after 90 s (max of 3 intervals and 90 s)', async () => {
     const { clock, poller } = setup([CHARGING, OFFLINE]);
     assert.equal(poller.isFresh(), false, 'nothing read yet');
     poller.start();
     await clock.advance(0);
     assert.equal(poller.isFresh(), true);
     assert.equal(poller.lastReading, CHARGING);
-    await clock.advance(30_000);
-    assert.equal(poller.isFresh(), true, 'exactly 3 intervals: still fresh');
+    await clock.advance(30_001);
+    assert.equal(poller.isFresh(), true, 'more than 3 intervals but less than 90 s: still fresh');
+    await clock.advance(90_000 - 30_001);
+    assert.equal(poller.isFresh(), true, 'exactly 90 s: still fresh');
     await clock.advance(1);
-    assert.equal(poller.isFresh(), false, 'more than 3 intervals: stale');
+    assert.equal(poller.isFresh(), false, 'more than 90 s: stale');
     assert.equal(poller.lastReading, CHARGING, 'the last reading is kept');
     poller.stop();
   });
 
-  it('backs off 2x the interval, doubling up to 5 minutes, then returns to normal', async () => {
-    const steps: Step[] = [WAITING, OFFLINE, OFFLINE, OFFLINE, OFFLINE, OFFLINE, OFFLINE, WAITING];
-    const { clock, poller } = setup(steps);
+  it('staleAfterMs: 90 s at least, 3 intervals beyond 30 s', () => {
+    assert.equal(MIN_STALE_AFTER_MS, 90_000);
+    assert.equal(staleAfterMs(5_000), 90_000);
+    assert.equal(staleAfterMs(10_000), 90_000);
+    assert.equal(staleAfterMs(30_000), 90_000);
+    assert.equal(staleAfterMs(60_000), 180_000);
+    assert.equal(staleAfterMs(300_000), 900_000);
+  });
+
+  for (const failures of [1, 2, 10]) {
+    it(`no backoff: next attempt one interval after each of ${failures} failure(s), then normal`, async () => {
+      const steps: Step[] = [WAITING, ...Array.from({ length: failures }, () => OFFLINE), WAITING];
+      const { clock, client, poller } = setup(steps);
+      poller.start();
+      await clock.advance(0);
+      await clock.advance((failures + 2) * INTERVAL);
+      assert.deepEqual(clock.delays, [0, ...Array.from({ length: failures + 3 }, () => INTERVAL)]);
+      assert.equal(client.calls, failures + 3);
+      poller.stop();
+    });
+  }
+
+  it('the next attempt is planned at the end of the previous one (no overlap), even for a slow failure', async () => {
+    let fail: (error: Error) => void = () => undefined;
+    const { clock, client, poller } = setup([WAITING, () => new Promise<RealTimeReading>((_resolve, reject) => {
+      fail = reject;
+    }), WAITING]);
     poller.start();
     await clock.advance(0);
-    await clock.advance(10_000 + 20_000 + 40_000 + 80_000 + 160_000 + 300_000 + 300_000);
-    assert.deepEqual(clock.delays, [0, 10_000, 20_000, 40_000, 80_000, 160_000, 300_000, 300_000, 10_000]);
-    assert.equal(MAX_BACKOFF_MS, 300_000);
-    assert.equal(backoffDelay(300_000, 1), 300_000);
+    await clock.advance(INTERVAL);
+    assert.equal(client.calls, 2);
+    await clock.advance(60_000);
+    assert.equal(client.calls, 2, 'no second request while the first is in flight');
+    assert.equal(clock.pending, 0);
+    fail(new TimeoutError(8000));
+    await clock.advance(0);
+    assert.equal(clock.pending, 1);
+    await clock.advance(INTERVAL);
+    assert.equal(client.calls, 3);
     poller.stop();
   });
 
-  it('logs online/offline transitions only, not every failure', async () => {
-    const { clock, poller, at } = setup([WAITING, OFFLINE, OFFLINE, OFFLINE, WAITING, WAITING]);
+  it('isolated failures: no warning, no "back online", one debug line each', async () => {
+    // One read in two fails: the reading never gets older than 90 s
+    const steps: Step[] = [WAITING];
+    for (let i = 0; i < 20; i++) {
+      steps.push(OFFLINE, OFFLINE, WAITING);
+    }
+    const { clock, poller, at } = setup(steps);
     poller.start();
     await clock.advance(0);
-    await clock.advance(10_000 + 20_000 + 40_000 + 80_000 + 10_000);
-    assert.deepEqual(at('info'), ['Garage: charger online', 'Garage: charge state Waiting', 'Garage: charger back online']);
+    await clock.advance(60 * INTERVAL);
+    assert.deepEqual(at('warn'), []);
+    assert.deepEqual(at('info'), ['Garage: charger online', 'Garage: charge state Waiting']);
+    assert.equal(at('debug').filter((line) => line.includes('read failed (V2C_NETWORK ECONNREFUSED), next attempt in 10 s')).length, 40);
+    assert.equal(poller.isFresh(), true);
+    poller.stop();
+  });
+
+  it('warns once when the reading becomes stale (HomeKit "No Response"), "back online" only after that warning', async () => {
+    const { clock, poller, at } = setup([WAITING, ...Array.from({ length: 20 }, () => OFFLINE), WAITING, WAITING]);
+    poller.start();
+    await clock.advance(0);
+    // Failures at 10, 20, ..., 90 s: the reading (0 s) is 90 s old at most, still fresh
+    await clock.advance(9 * INTERVAL);
+    assert.deepEqual(at('warn'), []);
+    // Failure at 100 s: stale
+    await clock.advance(INTERVAL);
     assert.deepEqual(at('warn'), ['Garage: charger unreachable, now offline (V2C_NETWORK ECONNREFUSED)']);
-    assert.equal(at('debug').filter((line) => line.includes('read failed')).length, 3);
-    assert.equal(at('debug').filter((line) => line.includes('read in')).length, 3);
+    await clock.advance(10 * INTERVAL);
+    assert.equal(at('warn').length, 1, 'one warning per outage');
+    await clock.advance(INTERVAL);
+    assert.deepEqual(at('info'), ['Garage: charger online', 'Garage: charge state Waiting', 'Garage: charger back online']);
+    await clock.advance(INTERVAL);
+    assert.equal(at('info').length, 3);
     poller.stop();
   });
 
-  it('unreachable at startup: one info line, then silence until it comes back', async () => {
-    const { clock, poller, at } = setup([new TimeoutError(5000), new TimeoutError(5000), CONNECTED]);
+  it('a second outage after a return gives a second warning and a second "back online"', async () => {
+    const outage = Array.from({ length: 12 }, () => OFFLINE);
+    const { clock, poller, at } = setup([WAITING, ...outage, WAITING, ...outage, WAITING]);
     poller.start();
     await clock.advance(0);
-    await clock.advance(20_000 + 40_000);
+    await clock.advance(30 * INTERVAL);
+    assert.equal(at('warn').filter((line) => line.includes('now offline')).length, 2);
+    assert.equal(at('info').filter((line) => line === 'Garage: charger back online').length, 2);
+    poller.stop();
+  });
+
+  it('unreachable at startup: one info line, then silence; "charger online" (not "back online") when it answers', async () => {
+    const { clock, poller, at } = setup([...Array.from({ length: 15 }, () => new TimeoutError(8000)), CONNECTED]);
+    poller.start();
+    await clock.advance(0);
+    await clock.advance(15 * INTERVAL);
     assert.deepEqual(at('info'), [
-      'Garage: charger not reachable yet (V2C_TIMEOUT after 5000 ms), retrying',
-      'Garage: charger back online',
+      'Garage: charger not reachable yet (V2C_TIMEOUT after 8000 ms), retrying',
+      'Garage: charger online',
       'Garage: charge state Connected',
     ]);
     assert.deepEqual(at('warn'), []);
@@ -286,13 +353,13 @@ describe('ChargerPoller: long outage warning', () => {
   const failures = (count: number) => Array.from({ length: count }, () => OFFLINE);
 
   it('nothing under 30 min; one line at the first failure after 30 min, then none even after 2 h; never the address', async () => {
-    const { clock, poller, at } = setup([WAITING, ...failures(40), WAITING]);
+    const { clock, poller, at } = setup([WAITING, ...failures(800), WAITING]);
     poller.start();
     await clock.advance(0);
     await clock.advance(LONG_OUTAGE_MS - 60_000);
     assert.deepEqual(longLines(at('warn')), [], 'under 30 min');
     await clock.advance(5 * 60_000 + 60_000);
-    assert.deepEqual(longLines(at('warn')), [LONG], 'first failure after 30 min (backoff up to 5 min)');
+    assert.deepEqual(longLines(at('warn')), [LONG], 'first failure after 30 min');
     await clock.advance(90 * 60_000);
     assert.deepEqual(longLines(at('warn')), [LONG], 'one line per outage');
     assert.ok(!at('warn').some((line) => line.includes('192.0.2')), 'no address');
@@ -301,19 +368,20 @@ describe('ChargerPoller: long outage warning', () => {
   });
 
   it('a new outage after a return gives a new line; a short outage gives none', async () => {
-    const { clock, poller, at } = setup([WAITING, ...failures(15), WAITING, OFFLINE, WAITING, ...failures(15), WAITING]);
+    const { clock, poller, at } = setup([WAITING, ...failures(200), WAITING, OFFLINE, WAITING, ...failures(200), WAITING]);
     poller.start();
     await clock.advance(0);
     await clock.advance(60 * 60_000);
     assert.deepEqual(longLines(at('warn')), [LONG]);
     await clock.advance(5 * 60 * 60_000);
     assert.deepEqual(longLines(at('warn')), [LONG, LONG], 'second long outage: a second line; the short one in between: none');
-    assert.equal(at('info').filter((line) => line === 'Garage: charger back online').length, 3);
+    // After each warned outage only: the single failure in between is not an outage
+    assert.equal(at('info').filter((line) => line === 'Garage: charger back online').length, 2);
     poller.stop();
   });
 
   it('unreachable since startup: the line comes after 30 min too', async () => {
-    const { clock, poller, at } = setup(failures(30));
+    const { clock, poller, at } = setup(failures(400));
     poller.start();
     await clock.advance(0);
     await clock.advance(LONG_OUTAGE_MS + 5 * 60_000);

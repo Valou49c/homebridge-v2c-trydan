@@ -7,6 +7,56 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 changes; they are marked **Breaking**. 0.5.0 is the first version published on npm; the earlier ones were not
 published.
 
+## 0.7.0 - 2026-12-04
+
+### Added
+
+- Option `enableLockControl` (per charger, off by default): a HomeKit lock "Charger lock" ("Verrou de la borne",
+  "Bloqueo del cargador") that locks (disables) or unlocks the charger. Locking during a charge stops it within a few
+  seconds; unlocking lets it resume by itself (observed). While the charger is locked, pause, resume and "Charge now"
+  are refused.
+- Option `enableScheduleControl` (per charger, off by default): a HomeKit switch "Charge now" ("Charge immédiate",
+  "Cargar ahora"). On: the charger charges without waiting for the schedule set in the V2C app, at once if a vehicle
+  is plugged in, otherwise when it is; **this can cost more** (the charge may run at the peak rate). Off: it waits for
+  the scheduled range again (a charge outside the range stops at once). The range is never changed; the V2C app does
+  not show this setting; the switch follows the changes made in the V2C app or with the charger's button.
+- Matter: only with energy over Matter (`enableEnergy`, Matter enabled), a Matter lock "Charger lock" and a Matter
+  "Charge now", shown as an outlet by the Home app, each behind its option. **Warning**: "turn on all the outlets"
+  then starts a charge through "Charge now" and resumes a paused charge through "Charger" ("turn off all the
+  outlets" stops or pauses it); see the README.
+- Each command is written once, confirmed by reading the charger back and never retried, with the rules of the pause
+  (one command at a time per charger, 5 s between two commands). The plugin writes only `Paused`, `Locked` and
+  `Timer` (0 or 1), each behind its own option; the settings form has the two new options.
+- A "Donate" button in the Homebridge UI (`funding` in `package.json`), `.github/FUNDING.yml` and a "Support"
+  section in the README, pointing to GitHub Sponsors. Support is optional and goes to the maintainer, not to V2C.
+
+### Changed
+
+- With `enableLockControl`, a charger locked on purpose is a normal state: no fault on "Vehicle plugged in" and
+  "Charging", and an info line instead of the warning. Without the option, nothing changes.
+- Logs: a failed read is logged at debug level only. `charger unreachable, now offline` is a warning only when the
+  tiles become "No Response" (the last reading is stale), and `charger back online` follows only such a warning.
+  After `charger not reachable yet` at startup, the first answer logs `charger online`.
+- README: explains the limited accuracy of "House" during a charge (clamp precision; the plugin shows what the
+  charger measures). The independence notice ("not affiliated with or endorsed by V2C") is now also at the top of the
+  README, in the package description and in the settings form, whose header lists the three controls.
+- Development only: the fake charger accepts `/write/Locked=0|1` and `/write/Timer=0|1` (that field only, none of the
+  real effects) and has a scenario `flaky` (half of the answers after 10 s, beyond the timeout).
+
+### Fixed
+
+- A slow charger (Wi-Fi) no longer shows "No Response" so often (ADR 0005):
+  - after a failed read, the next attempt comes one polling interval later, as after a successful one (the backoff of
+    up to 5 min is removed);
+  - the tiles and the Matter powers keep the last reading for **90 s** (or 3 polling intervals, if longer) instead of
+    3 polling intervals (30 s by default); shown values can therefore be up to 90 s old, and energy is still not
+    integrated over a gap longer than 3 polling intervals;
+  - reads and writes time out after **8 s** instead of 5 s.
+- Commands (pause and resume, lock, "Charge now"; HomeKit and Matter) are accepted while the last reading is fresh
+  (less than 90 s, or 3 polling intervals), even if the last read failed; they are refused as "charger offline" only
+  without a fresh reading. After a failed read, a command equal to the cached value is sent anyway (the cache may be
+  old) instead of "nothing sent".
+
 ## 0.6.0 - 2026-11-29
 
 ### Added

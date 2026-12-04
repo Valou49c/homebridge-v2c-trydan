@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 
 import { checkPackFiles, checkTarListing } from '../../scripts/lib/pack.mjs';
 
@@ -42,5 +43,20 @@ describe('scripts/lib/pack.mjs checkPackFiles', () => {
       unexpected: ['src/index.ts', 'test/hbConfig/config.json', '.env', 'dist/notes.txt'],
       missing: ['config.schema.json'],
     });
+  });
+});
+
+describe('package.json funding', () => {
+  it('points to a GitHub Sponsors page over https', () => {
+    const pkg = JSON.parse(readFileSync(new URL('../../../package.json', import.meta.url), 'utf8')) as {
+      funding?: { type?: unknown; url?: unknown };
+    };
+    assert.equal(pkg.funding?.type, 'github');
+    const raw = pkg.funding?.url;
+    assert.ok(typeof raw === 'string');
+    const url = new URL(raw);
+    assert.equal(url.protocol, 'https:');
+    assert.equal(url.hostname, 'github.com');
+    assert.match(url.pathname, /^\/sponsors\/[A-Za-z0-9-]+$/);
   });
 });
