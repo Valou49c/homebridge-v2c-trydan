@@ -7,6 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 changes; they are marked **Breaking**. 0.5.0 is the first version published on npm; the earlier ones were not
 published.
 
+## Unreleased
+
+### Changed
+
+- Development dependencies updated (no change for users).
+
 ## 0.7.0 - 2026-12-04
 
 ### Added

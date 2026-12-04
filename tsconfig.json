@@ -13,6 +13,9 @@
     "noFallthroughCasesInSwitch": true,
     "declaration": true,
     "skipLibCheck": true,
+    "types": [
+      "node"
+    ],
     "outDir": "dist",
     "sourceMap": true,
     "allowSyntheticDefaultImports": true,
