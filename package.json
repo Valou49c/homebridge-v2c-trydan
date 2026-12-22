@@ -55,7 +55,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@homebridge/hap-nodejs": "2.3.1",
+    "@homebridge/hap-nodejs": "2.4.0",
     "@types/node": "^22.20.7",
     "eslint": "^10.16.0",
     "homebridge": "^2.5.1",
